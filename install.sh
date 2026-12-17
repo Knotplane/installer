@@ -22,6 +22,10 @@ KNOTPLANE_HOST_COMMAND_URL=""
 KNOTPLANE_HOST_COMMAND_SHA256=""
 MANIFEST_FILE=""
 DRY_RUN=0
+SKIP_DOCKER_INSTALL=0
+HOST_PLATFORM=""
+DOCKER_APT_DISTRO=""
+DOCKER_APT_SUITE=""
 SKIP_RESOURCE_CHECK=0
 NETWORK_MODE="auto"
 PUBLIC_IP=""
@@ -74,13 +78,16 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Installs a fixed Knotplane image release on Ubuntu 24.04.
+Installs a fixed Knotplane image release on AMD64/ARM64 Linux.
+Automatic Docker setup: Ubuntu 22.04/24.04/26.04 or Debian 12/13.
+Other Linux hosts can opt in with an existing local Docker Engine and Compose.
 
 Options:
   --manifest-url HTTPS_URL    image-release manifest URL
   --public-ip IPV4            publish the initial setup URL through this public IPv4 address
   --local-only                keep HTTP and HTTPS ingress bound to this server only
-  --dry-run                   validate the release plan without changing the host
+  --dry-run, --check          validate the release plan without changing the host
+  --skip-docker-install       use existing local Docker; never install or start it
   --skip-resource-check       skip memory and disk capacity checks
   --help                      show this help
 
@@ -106,7 +113,8 @@ parse_args() {
       --local-only)
         (( PUBLIC_IP_SPECIFIED == 0 )) || fail "--local-only cannot be used with --public-ip"
         NETWORK_MODE="local"; LOCAL_ONLY_SPECIFIED=1; shift ;;
-      --dry-run) DRY_RUN=1; shift ;;
+      --dry-run|--check) DRY_RUN=1; shift ;;
+      --skip-docker-install) SKIP_DOCKER_INSTALL=1; shift ;;
       --skip-resource-check) SKIP_RESOURCE_CHECK=1; shift ;;
       --help) usage; exit 0 ;;
       *) fail "unknown option: $1" ;;
@@ -201,12 +209,57 @@ compose_url() { printf '%s/%s/compose.release.yaml' "$RELEASE_ORIGIN" "$KNOTPLAN
 
 detect_platform() {
   local os_release="/etc/os-release" distro version
-  if ((DRY_RUN)) && [[ -n "${KNOTPLANE_OS_RELEASE_FILE:-}" ]]; then os_release="$KNOTPLANE_OS_RELEASE_FILE"; fi
-  [[ -r "$os_release" ]] || fail "only Ubuntu 24.04 is supported"
-  distro="$(awk -F= '$1 == "ID" { value=substr($0,4); gsub(/^"|"$/, "", value); print value; exit }' "$os_release")"
-  version="$(awk -F= '$1 == "VERSION_ID" { value=substr($0,12); gsub(/^"|"$/, "", value); print value; exit }' "$os_release")"
-  [[ "$distro" == ubuntu && "$version" == 24.04 ]] || fail "only Ubuntu 24.04 is supported"
+  [[ "$(uname -s)" == Linux ]] || fail "Knotplane requires a Linux host"
   case "$(uname -m)" in x86_64|aarch64) ;; *) fail "only AMD64 and ARM64 are supported" ;; esac
+  if ((DRY_RUN)) && [[ -n "${KNOTPLANE_OS_RELEASE_FILE:-}" ]]; then os_release="$KNOTPLANE_OS_RELEASE_FILE"; fi
+  distro=""; version=""
+  if [[ -r "$os_release" ]]; then
+    distro="$(awk -F= '$1 == "ID" { value=substr($0,4); gsub(/^"|"$/, "", value); print value; exit }' "$os_release")"
+    version="$(awk -F= '$1 == "VERSION_ID" { value=substr($0,12); gsub(/^"|"$/, "", value); print value; exit }' "$os_release")"
+  fi
+
+  # Only fixed, explicitly supported distribution/suite pairs reach APT.
+  # Never source /etc/os-release or interpolate its raw values into an APT URL.
+  DOCKER_APT_DISTRO=""; DOCKER_APT_SUITE=""
+  case "$distro:$version" in
+    ubuntu:22.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=jammy ;;
+    ubuntu:24.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=noble ;;
+    ubuntu:26.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=resolute ;;
+    debian:12) DOCKER_APT_DISTRO=debian; DOCKER_APT_SUITE=bookworm ;;
+    debian:13) DOCKER_APT_DISTRO=debian; DOCKER_APT_SUITE=trixie ;;
+  esac
+  if ((SKIP_DOCKER_INSTALL)); then
+    HOST_PLATFORM="Linux (existing Docker)"
+  elif [[ -n "$DOCKER_APT_SUITE" ]]; then
+    HOST_PLATFORM="$DOCKER_APT_DISTRO $version"
+  else
+    fail "automatic Docker installation supports Ubuntu 22.04/24.04/26.04 and Debian 12/13; for another Linux host, install Docker Engine and Compose first and pass --skip-docker-install"
+  fi
+}
+
+verify_docker_target() {
+  local endpoint
+  case "${DOCKER_HOST:-}" in
+    ''|unix:///var/run/docker.sock|unix:///run/docker.sock) ;;
+    *) fail "Knotplane requires the local Docker socket, not a remote or rootless DOCKER_HOST" ;;
+  esac
+  # Docker context settings may override DOCKER_HOST. The release bind-mounts
+  # the host socket and assumes its containers run on this same machine.
+  if command -v docker >/dev/null 2>&1; then
+    endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" \
+      || fail "could not inspect the active Docker context"
+    case "$endpoint" in
+      unix:///var/run/docker.sock|unix:///run/docker.sock) ;;
+      *) fail "select a Docker context using the local rootful Docker socket" ;;
+    esac
+  fi
+}
+
+verify_existing_docker() {
+  command -v docker >/dev/null 2>&1 || fail "Docker Engine is missing; install and start it before using --skip-docker-install"
+  docker compose version >/dev/null 2>&1 || fail "Docker Compose plugin is missing; install it before using --skip-docker-install"
+  [[ "$(docker info --format '{{.OSType}}' 2>/dev/null)" == linux ]] \
+    || fail "the local Linux Docker daemon is unavailable; start it and check access to /var/run/docker.sock"
 }
 
 check_resources() {
@@ -224,16 +277,19 @@ check_resources() {
 run() { if ((DRY_RUN)); then printf '[dry-run]'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
 install_docker() {
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then return; fi
-  say "Installing Docker Engine and Docker Compose from Docker's Ubuntu repository"
+  local docker_repo
+  if ((SKIP_DOCKER_INSTALL)); then return 0; fi
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then return 0; fi
+  docker_repo="https://download.docker.com/linux/${DOCKER_APT_DISTRO}"
+  say "Installing Docker Engine and Compose from $docker_repo ($DOCKER_APT_SUITE)"
   run apt-get update; run apt-get install -y ca-certificates curl gnupg; run install -m 0755 -d /etc/apt/keyrings
   if ((DRY_RUN)); then say "Would install Docker's signed repository key and package source"; else
-    curl --fail --show-error --silent --location --proto '=https' --tlsv1.2 https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+    curl --fail --show-error --silent --location --proto '=https' --tlsv1.2 "$docker_repo/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
     chmod a+r /etc/apt/keyrings/docker.gpg
-    printf '%s\n' "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list
+    printf '%s\n' "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] $docker_repo $DOCKER_APT_SUITE stable" > /etc/apt/sources.list.d/docker.list
   fi
   run apt-get update; run apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-  ((DRY_RUN)) || systemctl enable --now docker
+  if ((!DRY_RUN)); then systemctl enable --now docker; fi
 }
 
 safe_root_owned_path() {
@@ -470,15 +526,25 @@ EOF
 }
 
 main() {
-  parse_args "$@"; load_manifest; validate_release_values; detect_platform; choose_network_mode; check_resources
+  parse_args "$@"; detect_platform
+  if ((!DRY_RUN)); then [[ "$(id -u)" -eq 0 ]] || fail "run this installer with sudo"; fi
+  verify_docker_target
+  if ((SKIP_DOCKER_INSTALL)); then verify_existing_docker; fi
+  trap 'rm -f -- "$MANIFEST_FILE"' EXIT
+  load_manifest; validate_release_values; choose_network_mode; check_resources
   if ((DRY_RUN)); then
-    say "Validated Ubuntu 24.04, $(uname -m), and immutable GHCR release $(release_id)"
-    say "Would install Docker if needed, pull GHCR images, and write $HOST_ENV with ${NETWORK_MODE} ingress"
-    rm -f -- "$MANIFEST_FILE"
+    say "Validated $HOST_PLATFORM, $(uname -m), and immutable GHCR release $(release_id)"
+    if ((SKIP_DOCKER_INSTALL)); then
+      say "Would reuse Docker without installing packages or changing the daemon"
+    else
+      say "Would install Docker from https://download.docker.com/linux/$DOCKER_APT_DISTRO ($DOCKER_APT_SUITE) if needed"
+    fi
+    say "Install plan: pull GHCR images and write $HOST_ENV with ${NETWORK_MODE} ingress"
+    rm -f -- "$MANIFEST_FILE"; trap - EXIT
     return
   fi
-  [[ "$(id -u)" -eq 0 ]] || fail "run this installer with sudo"
-  assert_fresh_host; adopt_resume_network_mode; install_docker
+  assert_fresh_host; adopt_resume_network_mode
+  if ((!SKIP_DOCKER_INSTALL)); then install_docker; verify_existing_docker; fi
   WORK_DIR="$(mktemp -d)"; trap 'status=$?; rm -rf -- "$WORK_DIR"; cleanup_unactivated_failure "$status"' EXIT
   if (( RESUME )); then RELEASE_DIR="${INSTALL_ROOT}/releases/$(release_id)"; else
     NEW_INSTALL=1; [[ -e /usr/local/bin/knotplane-host || -L /usr/local/bin/knotplane-host ]] && HOST_COMMAND_PREEXISTED=1

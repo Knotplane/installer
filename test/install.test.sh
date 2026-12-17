@@ -6,6 +6,7 @@ readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly INSTALLER="$ROOT/install.sh"
 readonly DIGEST='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
+unset DOCKER_HOST DOCKER_CONTEXT
 KNOTPLANE_INSTALLER_LIBRARY=1 source "$INSTALLER"
 
 fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
@@ -41,7 +42,7 @@ make_fixture_environment() {
   fixture_bin="$fixture_root/bin"
   mkdir -p "$fixture_bin"
   printf 'ID=ubuntu\nVERSION_ID="24.04"\n' > "$fixture_os"
-  printf '%s\n' '#!/usr/bin/env bash' 'printf "x86_64\\n"' > "$fixture_bin/uname"
+  printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac' > "$fixture_bin/uname"
   cat > "$fixture_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -57,14 +58,21 @@ while (($#)); do
 done
 cp "$KNOTPLANE_MANIFEST_FIXTURE" "$output"
 EOF
-  chmod 0755 "$fixture_bin/uname" "$fixture_bin/curl"
+  cat > "$fixture_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *' context inspect '*) printf '%s\n' 'unix:///var/run/docker.sock' ;;
+  *) exit 92 ;;
+esac
+EOF
+  chmod 0755 "$fixture_bin/uname" "$fixture_bin/curl" "$fixture_bin/docker"
 }
 
 cleanup_fixture_environment() { rm -rf -- "$fixture_root"; }
 
 run_dry() {
   PATH="$fixture_bin:$PATH" KNOTPLANE_OS_RELEASE_FILE="$fixture_os" KNOTPLANE_MANIFEST_FIXTURE="$fixture_manifest" \
-    bash "$INSTALLER" --dry-run --skip-resource-check --manifest-url https://example.invalid/images.env 2>&1
+    bash "$INSTALLER" --dry-run --skip-resource-check --manifest-url https://example.invalid/images.env "$@" 2>&1
 }
 
 test_static_safety() {
@@ -176,6 +184,52 @@ test_dry_run() {
   pass "dry-run validates immutable image releases without changing the host"
 }
 
+test_linux_docker_modes() {
+  local output distro version suite row
+  make_fixture_environment
+  make_manifest "$fixture_manifest" "ghcr.io/knotplane/control@sha256:$DIGEST"
+  # Do not inspect the developer or CI runner's real Docker context.
+  cat > "$fixture_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *' context inspect '*) printf '%s\n' "${FIXTURE_DOCKER_ENDPOINT:-unix:///var/run/docker.sock}" ;;
+  *' compose version '*) [[ ${FIXTURE_COMPOSE_PRESENT:-1} == 1 ]] ;;
+  *' info '*) printf '%s\n' "${FIXTURE_DOCKER_OS:-linux}" ;;
+  *) exit 92 ;;
+esac
+EOF
+  chmod 0755 "$fixture_bin/docker"
+  for row in 'ubuntu:22.04:jammy' 'ubuntu:24.04:noble' 'ubuntu:26.04:resolute' 'debian:12:bookworm' 'debian:13:trixie'; do
+    IFS=: read -r distro version suite <<<"$row"
+    printf 'ID=%s\nVERSION_ID="%s"\n' "$distro" "$version" > "$fixture_os"
+    output="$(run_dry --check)" || fail "$distro $version was rejected: $output"
+    [[ "$output" == *"linux/$distro ($suite)"* ]] || fail "incorrect APT repository for $distro $version"
+  done
+
+  printf 'ID=rocky\nVERSION_ID="9.7"\n' > "$fixture_os"
+  if output="$(run_dry)"; then fail 'unsupported automatic Docker installation was accepted'; fi
+  [[ "$output" == *'pass --skip-docker-install'* ]] || fail 'missing guidance for unsupported automatic installation'
+
+  output="$(run_dry --skip-docker-install)" || fail "existing-Docker dry-run was rejected: $output"
+  [[ "$output" == *'Would reuse Docker'* && "$output" != *'download.docker.com'* ]] || fail 'existing-Docker mode planned package changes'
+
+  if output="$(FIXTURE_COMPOSE_PRESENT=0 run_dry --skip-docker-install)"; then fail 'missing Compose was accepted'; fi
+  [[ "$output" == *'Compose plugin is missing'* ]] || fail 'missing Compose guidance was not emitted'
+
+  if output="$(FIXTURE_DOCKER_OS=windows run_dry --skip-docker-install)"; then fail 'non-Linux daemon was accepted'; fi
+  [[ "$output" == *'Linux Docker daemon is unavailable'* ]] || fail 'missing daemon guidance was not emitted'
+
+  if output="$(FIXTURE_DOCKER_ENDPOINT=ssh://external.example run_dry --skip-docker-install)"; then fail 'remote Docker context was accepted'; fi
+  [[ "$output" == *'local rootful Docker socket'* ]] || fail 'remote context guidance was not emitted'
+  if output="$(DOCKER_HOST=tcp://external.example:2376 run_dry)"; then fail 'remote DOCKER_HOST was accepted'; fi
+
+  printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in -s) echo Darwin ;; -m) echo aarch64 ;; esac' > "$fixture_bin/uname"
+  if output="$(run_dry --skip-docker-install)"; then fail 'non-Linux host was accepted'; fi
+  [[ "$output" == *'requires a Linux host'* ]] || fail 'missing non-Linux host guidance'
+  cleanup_fixture_environment
+  pass "Linux Docker modes select signed distro repositories and reject unsupported or remote paths"
+}
+
 make_main_fixture() {
   fixture_root=$(mktemp -d)
   fixture_os="$fixture_root/os-release"
@@ -229,6 +283,8 @@ EOF
 set -Eeuo pipefail
 case " $* " in
   *' ps -aq '*|*' volume ls '*) exit 0 ;;
+  *' context inspect '*) printf '%s\n' 'unix:///var/run/docker.sock'; exit 0 ;;
+  *' info '*) printf '%s\n' linux; exit 0 ;;
   *' compose version '*) printf '%s\n' 'Docker Compose version v2'; exit 0 ;;
   *' ps --services --status running '*) printf '%s\n' control agent ingress; exit 0 ;;
   *' exec -T control test -s /data/setup-token '*) exit 0 ;;
@@ -242,7 +298,11 @@ printf '%s\n' 0
 EOF
   cat > "$fixture_bin/uname" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' x86_64
+case "$1" in
+  -s) printf '%s\n' Linux ;;
+  -m) printf '%s\n' x86_64 ;;
+  *) exit 1 ;;
+esac
 EOF
   cat > "$fixture_bin/ip" <<'EOF'
 #!/usr/bin/env bash
@@ -263,14 +323,16 @@ EOF
 }
 
 run_fresh_main() {
+  local test_ip=$1
+  shift
   PATH="$fixture_bin:$PATH" \
   KNOTPLANE_OS_RELEASE_FILE="$fixture_os" \
   KNOTPLANE_TEST_MANIFEST="$fixture_manifest" \
   KNOTPLANE_TEST_COMPOSE="$fixture_compose" \
   KNOTPLANE_TEST_HOST_COMMAND="$fixture_host_command" \
-  KNOTPLANE_TEST_IP="$1" \
+  KNOTPLANE_TEST_IP="$test_ip" \
   KNOTPLANE_INSTALLER_TEST_MODE=1 \
-    bash "$fixture_installer" --skip-resource-check "${@:2}" > "$fixture_root/output" 2>&1
+    bash "$fixture_installer" --skip-resource-check "$@" > "$fixture_root/output" 2>&1
 }
 
 test_fresh_main_network_modes() {
@@ -283,7 +345,8 @@ test_fresh_main_network_modes() {
   cleanup_fixture_environment
 
   make_main_fixture
-  run_fresh_main 8.8.8.8 --local-only || fail "fresh local-only installation failed: $(<"$fixture_root/output")"
+  printf 'ID=rocky\nVERSION_ID="9.7"\n' > "$fixture_os"
+  run_fresh_main 8.8.8.8 --local-only --skip-docker-install || fail "fresh local-only installation failed: $(<"$fixture_root/output")"
   if grep -Fq 'KNOTPLANE_ADMIN_IP=' "$fixture_config/host.env"; then fail "local-only install persisted a public admin IP"; fi
   grep -Fqx 'KNOTPLANE_HTTP_PORT=8080' "$fixture_config/host.env" || fail "local-only install did not retain loopback HTTP port"
   grep -Fqx 'KNOTPLANE_ROUTE_BIND=127.0.0.1' "$fixture_config/host.env" || fail "local-only install exposed ingress"
@@ -408,6 +471,7 @@ test_public_ipv4_selection
 test_network_options
 test_direct_interface_detection
 test_dry_run
+test_linux_docker_modes
 test_fresh_main_network_modes
 test_stdin_invocation
 test_rejects_invalid_image
