@@ -66,6 +66,8 @@ test_static_safety() {
   grep -Fq 'env -u KNOTPLANE_VERSION -u KNOTPLANE_CONTROL_IMAGE -u KNOTPLANE_AGENT_IMAGE -u KNOTPLANE_MEDIA_WORKER_IMAGE' "$INSTALLER" || fail "inherited image variables can override the manifest"
   grep -Fq 'wait_for_required_services' "$INSTALLER" || fail "activation does not wait for all managed services"
   grep -Fq 'KNOTPLANE_ADMIN_BIND=127.0.0.1' "$INSTALLER" || fail "management UI is not loopback-bound"
+  grep -Fq 'chmod 0755 "$RELEASE_DIR"' "$INSTALLER" || fail "release directory is not made non-writable after a permissive umask"
+  grep -Fq '(( (8#$mode & 8#22) == 0 ))' "$INSTALLER" || fail "stored release validation accepts group- or world-writable metadata"
   pass "installer uses pinned GHCR images without a source build"
 }
 
@@ -134,6 +136,54 @@ EOF
   pass "tampered resumed release files are rejected before Docker runs"
 }
 
+test_release_metadata_permissions() {
+  local permission_root metadata_path observed original_umask
+  permission_root=$(mktemp -d)
+  metadata_path="$permission_root/metadata"
+  original_umask=$(umask)
+  umask 0002
+  mkdir "$permission_root/release"
+  umask "$original_umask"
+  chmod 0755 "$permission_root/release"
+  observed=$(stat -c '%a' "$permission_root/release" 2>/dev/null || stat -f '%Lp' "$permission_root/release")
+  [[ $observed == 755 ]] || fail "release directory remains group-writable after umask 0002"
+  : > "$metadata_path"
+
+  # Exercise the installer permission gate with Linux stat output. The local
+  # test host is not root, so ownership is deliberately supplied by this
+  # narrow shell-function fixture.
+  stat() {
+    if [[ ${1:-} == -c ]]; then
+      printf '0 %s\n' "$KNOTPLANE_FAKE_STAT_MODE"
+      return
+    fi
+    command stat "$@"
+  }
+  KNOTPLANE_FAKE_STAT_MODE=775
+  if safe_root_owned_path "$metadata_path"; then
+    fail "group-writable release metadata was accepted"
+  fi
+  KNOTPLANE_FAKE_STAT_MODE=664
+  if safe_root_owned_path "$metadata_path"; then
+    fail "group-writable release file was accepted"
+  fi
+  KNOTPLANE_FAKE_STAT_MODE=2775
+  if safe_root_owned_path "$metadata_path"; then
+    fail "group-writable setgid release directory was accepted"
+  fi
+  KNOTPLANE_FAKE_STAT_MODE=1777
+  if safe_root_owned_path "$metadata_path"; then
+    fail "world-writable sticky release directory was accepted"
+  fi
+  KNOTPLANE_FAKE_STAT_MODE=2755
+  safe_root_owned_path "$metadata_path" || fail "non-writable setgid release directory was rejected"
+  KNOTPLANE_FAKE_STAT_MODE=755
+  safe_root_owned_path "$metadata_path" || fail "non-writable release metadata was rejected"
+  unset -f stat
+  rm -rf -- "$permission_root"
+  pass "release metadata rejects unsafe modes after a permissive umask"
+}
+
 test_requires_all_compose_services() {
   compose_release() { printf 'control\n'; }
   if required_services_running; then
@@ -150,4 +200,5 @@ test_stdin_invocation
 test_rejects_invalid_image
 test_manifest_contract
 test_rejects_tampered_resume_files
+test_release_metadata_permissions
 test_requires_all_compose_services
