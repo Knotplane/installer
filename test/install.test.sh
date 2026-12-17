@@ -52,10 +52,11 @@ while (($#)); do
     --output) output="$2"; shift 2 ;;
     --proto) shift 2 ;;
     --fail|--show-error|--silent|--location|--tlsv1.2) shift ;;
-    https://*) shift ;;
+    https://*) url="$1"; shift ;;
     *) printf 'unexpected curl argument: %s\n' "$1" >&2; exit 64 ;;
   esac
 done
+[[ -z "${KNOTPLANE_EXPECTED_URL:-}" || "$url" == "$KNOTPLANE_EXPECTED_URL" ]] || exit 91
 cp "$KNOTPLANE_MANIFEST_FIXTURE" "$output"
 EOF
   cat > "$fixture_bin/docker" <<'EOF'
@@ -533,3 +534,22 @@ test_rejects_tampered_resume_files
 test_release_metadata_permissions
 test_requires_all_compose_services
 test_tty_setup_urls
+
+(
+  make_fixture_environment
+  trap cleanup_fixture_environment EXIT
+  make_manifest "$fixture_manifest" "ghcr.io/knotplane/control@sha256:$DIGEST"
+  export PATH="$fixture_bin:$PATH" KNOTPLANE_OS_RELEASE_FILE="$fixture_os" KNOTPLANE_MANIFEST_FIXTURE="$fixture_manifest"
+  unset KNOTPLANE_IMAGE_MANIFEST_URL
+  export KNOTPLANE_EXPECTED_URL=https://knotplane.tah5882.dev/releases/v0.1.0/images.env
+  result="$(bash "$INSTALLER" --check --local-only --skip-resource-check --version v0.1.0)"
+  [[ "$result" == *"immutable GHCR release v0.1.0"* ]] || fail "pin failed"
+  export KNOTPLANE_EXPECTED_URL=https://knotplane.tah5882.dev/releases/v0.1.1/images.env
+  if result="$(bash "$INSTALLER" --check --version v0.1.1 2>&1)"; then fail "accepted the wrong manifest version"; fi
+  [[ "$result" == *"manifest version does not match v0.1.1"* ]] || fail "wrong manifest failure"
+  if result="$(bash "$INSTALLER" --check --version v0.1.2 2>&1)"; then fail "missing manifest fell back"; fi
+  [[ "$result" == *"could not fetch official manifest for v0.1.2"* ]] || fail "wrong missing manifest failure"
+  if bash "$INSTALLER" --check --version ../v0.1.0 >/dev/null 2>&1; then fail "accepted invalid version"; fi
+  if bash "$INSTALLER" --check --manifest-url https://example.invalid/images.env --version v0.1.0 >/dev/null 2>&1; then fail "accepted competing selectors"; fi
+  pass "official release pins validate version and never fall back"
+)
