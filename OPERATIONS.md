@@ -16,6 +16,7 @@ sudo knotplane-host status
 sudo knotplane-host doctor
 sudo knotplane-host restart
 sudo knotplane-host setup-token
+sudo knotplane-host setup-url
 sudo knotplane-host update
 sudo knotplane-host rollback
 sudo knotplane-host backup
@@ -66,8 +67,12 @@ That legacy path builds on the host and can be rolled back alongside GHCR
 releases.
 
 `setup-token` prints the one-time owner setup token only to the terminal of a
-root operator on the server. It is never printed by the installer or written
-to logs.
+root operator on the server. `setup-url` prints the one-time registration URL
+only to an interactive terminal. It includes the token in the URL fragment,
+which is removed by the setup page after it is read. Neither command writes a
+token to logs. A public URL is emitted only after its HTTPS certificate passes
+a local verification. If it is pending, make TCP 80 and 443 reachable and run
+`setup-url` again. Do not bypass a browser certificate warning.
 
 `backup` saves the host configuration, active Compose definition, release
 history, and a SQLite-consistent copy of the Control Plane state. It does not

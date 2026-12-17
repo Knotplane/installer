@@ -38,6 +38,39 @@ images locally.
 without installing packages, pulling images, or changing the host.
 `--skip-resource-check` is intended only for constrained test environments.
 
+## Initial console access
+
+For a new host with a public IPv4 directly attached to a local network
+interface, the installer opens TCP 80 and 443 in its Compose configuration and
+obtains a short-lived IP-address certificate through the bundled ingress. The
+installer does not change a cloud firewall or an operating-system firewall. A
+cloud NAT needs an explicit address:
+
+```bash
+sudo bash /tmp/knotplane-install.sh --public-ip 8.8.8.8
+```
+
+Use the real public IPv4 in place of the example. `--local-only` keeps the
+initial management and ingress paths on the server. The installer refuses a
+new public install when ports 80 or 443 are already in use.
+
+After startup, an interactive terminal prints one-time setup URLs. The public
+link uses `https://PUBLIC_IP/setup#token=...`; the fragment stays in the
+browser and is removed after the setup screen reads it. A localhost link is
+also shown for recovery. No setup URL is printed when stdout is redirected,
+including `curl | sudo bash` in CI logs. Run this command on the server to
+show a fresh copy while setup is still incomplete:
+
+```bash
+sudo knotplane-host setup-url
+```
+
+The public link is shown only after the locally verified TLS certificate is
+trusted for that IP. If issuance is pending, do not bypass a browser warning.
+Keep TCP 80 and 443 reachable, then run `setup-url` again. The token works
+once and is deleted when the owner is registered. Anyone holding the link can
+create that owner account, so do not share it.
+
 ## Host layout
 
 ```text
@@ -55,12 +88,12 @@ only the same fixed release to resume; it does not follow symlinks or trust
 writable state. `knotplane-host update` and `knotplane-host rollback` handle
 later releases while preserving named Docker volumes and `/etc/knotplane/host.env`.
 
-The management interface remains bound to `127.0.0.1:4310`. From a workstation
-use `ssh -L 4310:127.0.0.1:4310 USER@SERVER`, then visit
-`http://localhost:4310`. `sudo knotplane-host setup-token` retrieves the
-one-time token directly on the server. The installer itself never prints it.
-Keep the terminal running that owns the SSH tunnel. If you already connected
-with that command, use the existing tunnel and do not open a second one.
+The management container remains bound to `127.0.0.1:4310`; public management
+access is handled by the HTTPS ingress and its dedicated route. From a
+workstation, `ssh -L 4310:127.0.0.1:4310 USER@SERVER` remains a local recovery
+path. `sudo knotplane-host setup-token` retrieves the one-time token directly
+on the server. `setup-url` is preferred because it emits a correctly formed
+one-time link only to an interactive terminal.
 
 The Agent needs access to the Docker socket to manage workloads. Use a host
 dedicated to Knotplane or an appropriately isolated Docker daemon.

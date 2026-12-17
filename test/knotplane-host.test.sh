@@ -4,6 +4,17 @@ IFS=$'\n\t'
 
 test_root=$(mktemp -d)
 trap 'rm -rf -- "$test_root"' EXIT
+
+run_in_pseudoterminal() {
+  local output=$1 command=$2 quoted
+  if script --version >/dev/null 2>&1; then
+    printf -v quoted '%q' "$command"
+    script -q -e -c "bash $quoted" "$output" >/dev/null 2>&1
+  else
+    script -q "$output" bash "$command" >/dev/null 2>&1
+  fi
+}
+
 mock_bin="$test_root/bin"
 host_env="$test_root/etc/host.env"
 install_dir="$test_root/opt/knotplane"
@@ -179,5 +190,44 @@ if (validate_release_archive "$invalid_archive") >/dev/null 2>&1; then
   echo 'release archive with a non-standard symlink must be rejected' >&2
   exit 1
 fi
+
+# A public setup URL is only emitted after the host has a trusted TLS path.
+# The pseudo-terminal keeps the one-time secret out of the test's CI output.
+cat > "$host_env" <<EOF
+KNOTPLANE_INSTALL_DIR=$install_dir
+KNOTPLANE_COMPOSE_PROJECT=knotplane-test
+KNOTPLANE_ADMIN_PORT=4310
+KNOTPLANE_ADMIN_IP=8.8.8.8
+KNOTPLANE_HTTP_PORT=80
+KNOTPLANE_HTTPS_PORT=443
+KNOTPLANE_ROUTE_BIND=0.0.0.0
+KNOTPLANE_ACME_RESOLVER=letsencrypt
+KNOTPLANE_BACKUP_DIR=$install_dir/backups
+EOF
+chmod 0600 "$host_env"
+setup_url_script="$test_root/setup-url.sh"
+setup_url_output="$test_root/setup-url.out"
+cat > "$setup_url_script" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+KNOTPLANE_HOST_LIBRARY=1 source "$script_dir/knotplane-host"
+require_root() { :; }
+require_docker() { :; }
+read_setup_token() { printf '%s' 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef'; }
+public_setup_tls_ready() { return 1; }
+command_setup_url
+EOF
+chmod 0700 "$setup_url_script"
+run_in_pseudoterminal "$setup_url_output" "$setup_url_script"
+grep -Fq 'http://localhost:4310/setup#token=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef' "$setup_url_output"
+if grep -Fq 'https://8.8.8.8/setup#token=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef' "$setup_url_output"; then
+  echo 'unverified public TLS must not receive a setup token URL' >&2
+  exit 1
+fi
+grep -Fq 'certificate is still pending' "$setup_url_output"
+sed -i.bak 's/public_setup_tls_ready() { return 1; }/public_setup_tls_ready() { return 0; }/' "$setup_url_script"
+run_in_pseudoterminal "$setup_url_output" "$setup_url_script"
+grep -Fq 'https://8.8.8.8/setup#token=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef' "$setup_url_output"
+grep -Fq 'http://localhost:4310/setup#token=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef' "$setup_url_output"
 
 echo 'knotplane-host tests passed'

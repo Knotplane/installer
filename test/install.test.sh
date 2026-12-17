@@ -11,6 +11,16 @@ KNOTPLANE_INSTALLER_LIBRARY=1 source "$INSTALLER"
 fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
 pass() { printf 'ok - %s\n' "$1"; }
 
+run_in_pseudoterminal() {
+  local output=$1 command=$2 quoted
+  if script --version >/dev/null 2>&1; then
+    printf -v quoted '%q' "$command"
+    script -q -e -c "bash $quoted" "$output" >/dev/null 2>&1
+  else
+    script -q "$output" bash "$command" >/dev/null 2>&1
+  fi
+}
+
 make_manifest() {
   local path="$1" control="$2"
   cat > "$path" <<EOF
@@ -68,7 +78,91 @@ test_static_safety() {
   grep -Fq 'KNOTPLANE_ADMIN_BIND=127.0.0.1' "$INSTALLER" || fail "management UI is not loopback-bound"
   grep -Fq 'chmod 0755 "$RELEASE_DIR"' "$INSTALLER" || fail "release directory is not made non-writable after a permissive umask"
   grep -Fq '(( (8#$mode & 8#22) == 0 ))' "$INSTALLER" || fail "stored release validation accepts group- or world-writable metadata"
+  grep -Fq -- '--noproxy' "$INSTALLER" || fail "public TLS verification can be diverted through a proxy"
+  grep -Fq -- '--connect-to "${PUBLIC_IP}:443:127.0.0.1:443"' "$INSTALLER" || fail "public TLS verification does not target the local ingress"
+  grep -Fq 'sudo bash -s -- --local-only' "$ROOT/.github/workflows/smoke.yml" || fail "CI does not opt out of public ingress"
   pass "installer uses pinned GHCR images without a source build"
+}
+
+test_public_ipv4_selection() {
+  local value
+  for value in 8.8.8.8 1.1.1.1 172.15.0.1 172.32.0.1; do
+    is_public_ipv4 "$value" || fail "public IPv4 was rejected: $value"
+  done
+  for value in 001.1.1.1 10.0.0.1 100.64.0.1 127.0.0.1 169.254.1.1 172.16.0.1 192.168.1.1 192.0.2.1 198.51.100.1 203.0.113.1 224.0.0.1 8.8.8.256; do
+    if is_public_ipv4 "$value"; then fail "non-public IPv4 was accepted: $value"; fi
+  done
+  pass "public IPv4 selection rejects local and special-use addresses"
+}
+
+test_network_options() {
+  NETWORK_MODE=auto; PUBLIC_IP=''; PUBLIC_IP_SPECIFIED=0; LOCAL_ONLY_SPECIFIED=0
+  parse_args --public-ip 8.8.8.8
+  [[ $NETWORK_MODE == public && $PUBLIC_IP == 8.8.8.8 ]] || fail "--public-ip did not select public ingress"
+  if (NETWORK_MODE=auto; PUBLIC_IP_SPECIFIED=0; LOCAL_ONLY_SPECIFIED=0; parse_args --local-only --public-ip 8.8.8.8) >/dev/null 2>&1; then
+    fail "conflicting network options were accepted"
+  fi
+  if (NETWORK_MODE=auto; PUBLIC_IP_SPECIFIED=0; LOCAL_ONLY_SPECIFIED=0; parse_args --public-ip 8.8.8.8 --local-only) >/dev/null 2>&1; then
+    fail "reversed conflicting network options were accepted"
+  fi
+  if (NETWORK_MODE=auto; PUBLIC_IP_SPECIFIED=0; LOCAL_ONLY_SPECIFIED=0; parse_args --public-ip 10.0.0.1) >/dev/null 2>&1; then
+    fail "private explicit public IP was accepted"
+  fi
+  pass "network options require an unambiguous public IPv4"
+}
+
+test_direct_interface_detection() {
+  ip() {
+    printf '%s\n' '2: eth0    inet 10.0.0.4/24 scope global' '3: eth1    inet 8.8.8.8/32 scope global'
+  }
+  [[ $(detect_direct_public_ipv4) == 8.8.8.8 ]] || fail "did not select the public address on a local interface"
+  unset -f ip
+  ip() { printf '%s\n' '2: eth0    inet 10.0.0.4/24 scope global'; }
+  if detect_direct_public_ipv4 >/dev/null; then fail "selected a private local interface address"; fi
+  unset -f ip
+  pass "automatic public mode only selects a local public interface address"
+}
+
+test_tty_setup_urls() {
+  local script output token noninteractive_output
+  make_fixture_environment
+  script="$fixture_root/tty-next-steps.sh"
+  output="$fixture_root/tty-next-steps.out"
+  token='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef'
+  cat > "$script" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+KNOTPLANE_INSTALLER_LIBRARY=1 source "$INSTALLER"
+KNOTPLANE_VERSION=v0.1.0
+NETWORK_MODE=public
+PUBLIC_IP=8.8.8.8
+read_setup_token() { printf '%s' '$token'; }
+verify_public_admin_tls() { return 1; }
+print_next_steps
+EOF
+  chmod 0700 "$script"
+  run_in_pseudoterminal "$output" "$script" || fail "interactive pending TLS instructions failed"
+  grep -Fq "http://localhost:4310/setup#token=$token" "$output" || fail "interactive local setup URL was omitted"
+  if grep -Fq "https://8.8.8.8/setup#token=$token" "$output"; then
+    fail "unverified public TLS output exposed the setup token"
+  fi
+  grep -Fq 'certificate is still pending' "$output" || fail "pending TLS guidance was omitted"
+
+  sed -i.bak 's/verify_public_admin_tls() { return 1; }/verify_public_admin_tls() { return 0; }/' "$script"
+  run_in_pseudoterminal "$output" "$script" || fail "interactive verified TLS instructions failed"
+  grep -Fq "https://8.8.8.8/setup#token=$token" "$output" || fail "trusted public setup URL was omitted"
+  grep -Fq "http://localhost:4310/setup#token=$token" "$output" || fail "trusted local setup URL was omitted"
+
+  NETWORK_MODE=public
+  PUBLIC_IP=8.8.8.8
+  KNOTPLANE_VERSION=v0.1.0
+  read_setup_token() { printf '%s' "$token"; }
+  noninteractive_output=$(print_next_steps)
+  [[ $noninteractive_output != *"$token"* ]] || fail "non-interactive output exposed a setup token"
+  [[ $noninteractive_output == *'interactive terminal'* ]] || fail "non-interactive output did not explain token handling"
+  unset -f read_setup_token
+  cleanup_fixture_environment
+  pass "setup URLs require a terminal and expose public tokens only after TLS verification"
 }
 
 test_dry_run() {
@@ -195,6 +289,9 @@ test_requires_all_compose_services() {
 }
 
 test_static_safety
+test_public_ipv4_selection
+test_network_options
+test_direct_interface_detection
 test_dry_run
 test_stdin_invocation
 test_rejects_invalid_image
@@ -202,3 +299,4 @@ test_manifest_contract
 test_rejects_tampered_resume_files
 test_release_metadata_permissions
 test_requires_all_compose_services
+test_tty_setup_urls

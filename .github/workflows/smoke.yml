@@ -28,12 +28,25 @@ jobs:
       - name: Verify and run the published installer
         run: |
           set -Eeuo pipefail
-          ! grep -Eq '(^|[[:space:]])(docker[[:space:]]+compose|docker)[[:space:]].*[[:space:]]build([[:space:]]|$)' install.sh
+          if grep -Eq '(^|[[:space:]])(docker[[:space:]]+compose|docker)[[:space:]].*[[:space:]]build([[:space:]]|$)' install.sh; then
+            printf '%s\n' 'published installer contains a local Docker build command' >&2
+            exit 1
+          elif [[ $? -ne 1 ]]; then
+            printf '%s\n' 'could not inspect the published installer for local Docker builds' >&2
+            exit 1
+          fi
           curl --fail --show-error --location --proto '=https' --tlsv1.2 \
             https://knotplane.tah5882.dev/install.sh \
             --output /tmp/knotplane-install.sh
           cmp --silent install.sh /tmp/knotplane-install.sh
-          cat /tmp/knotplane-install.sh | sudo bash
+          cat /tmp/knotplane-install.sh | sudo bash -s -- --local-only > /tmp/knotplane-install.log 2>&1
+          if grep -Eq 'token=[A-Za-z0-9_-]{32}' /tmp/knotplane-install.log; then
+            printf '%s\n' 'installer wrote a setup URL to a redirected log' >&2
+            exit 1
+          elif [[ $? -ne 1 ]]; then
+            printf '%s\n' 'could not inspect the installer log for setup URLs' >&2
+            exit 1
+          fi
 
       - name: Verify immutable images and the installed host
         run: |
