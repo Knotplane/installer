@@ -18,6 +18,18 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Check shell syntax
-        run: bash -n install.sh && bash -n knotplane-host
+        run: bash -n install.sh && bash -n knotplane-host && bash -n vm/install-macos.sh
       - name: Test installation and host operations with fixtures
-        run: bash test/install.test.sh && bash test/knotplane-host.test.sh
+        run: bash test/install.test.sh && bash test/knotplane-host.test.sh && bash test/vm-macos.test.sh
+
+  hyperv-fixtures:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Parse and test the Hyper-V guest launcher against fixtures
+        shell: powershell
+        run: .\test\vm-hyperv.test.ps1
