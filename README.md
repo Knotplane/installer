@@ -23,6 +23,12 @@ packages or disable SELinux/firewalld. If Docker packaging conflicts are reporte
 review the host first; the existing-Docker path is an alternative for a host
 already running Docker Engine and Compose.
 
+## Mac and Windows Server physical hosts
+
+Run Knotplane in a dedicated Ubuntu VM instead of running the Linux installer in
+macOS, Windows PowerShell, or Docker Desktop. See the [VM host guide](vm/README.md)
+for Mac with Multipass and Windows Server with Hyper-V.
+
 ## Installation model
 
 The production URL is `https://knotplane.tah5882.dev/install.sh`. Download the
