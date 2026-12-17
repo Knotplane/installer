@@ -1,0 +1,37 @@
+name: Smoke installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify and run the published installer
+        run: |
+          set -Eeuo pipefail
+          curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+            https://knotplane.tah5882.dev/install.sh \
+            --output /tmp/knotplane-install.sh
+          cmp --silent install.sh /tmp/knotplane-install.sh
+          cat /tmp/knotplane-install.sh | sudo bash
+
+      - name: Verify the installed host without exposing the setup token
+        run: |
+          set -Eeuo pipefail
+          sudo knotplane-host doctor
+          sudo knotplane-host status
+          curl --fail --silent --show-error --max-time 10 \
+            http://127.0.0.1:4310/api/v1/session >/dev/null
+          setup_token="$(sudo knotplane-host setup-token)"
+          test -n "$setup_token"
+          unset setup_token
