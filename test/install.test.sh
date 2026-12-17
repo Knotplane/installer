@@ -176,6 +176,121 @@ test_dry_run() {
   pass "dry-run validates immutable image releases without changing the host"
 }
 
+make_main_fixture() {
+  fixture_root=$(mktemp -d)
+  fixture_os="$fixture_root/os-release"
+  fixture_bin="$fixture_root/bin"
+  fixture_install="$fixture_root/opt/knotplane"
+  fixture_config="$fixture_root/etc/knotplane"
+  fixture_manifest="$fixture_root/images.env"
+  fixture_compose="$fixture_root/compose.release.yaml"
+  fixture_host_command="$fixture_root/knotplane-host"
+  fixture_installer="$fixture_root/install.sh"
+  mkdir -p "$fixture_bin"
+  printf 'ID=ubuntu\nVERSION_ID="24.04"\n' > "$fixture_os"
+  printf 'services:\n  control:\n    image: example\n' > "$fixture_compose"
+  printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture_host_command"
+  chmod 0755 "$fixture_host_command"
+  local compose_sha host_sha
+  compose_sha=$(sha256sum "$fixture_compose" | awk '{print $1}')
+  host_sha=$(sha256sum "$fixture_host_command" | awk '{print $1}')
+  cat > "$fixture_manifest" <<EOF
+KNOTPLANE_VERSION=v0.1.0
+KNOTPLANE_COMPOSE_SHA256=$compose_sha
+KNOTPLANE_CONTROL_IMAGE=ghcr.io/knotplane/control@sha256:$DIGEST
+KNOTPLANE_AGENT_IMAGE=ghcr.io/knotplane/agent@sha256:$DIGEST
+KNOTPLANE_MEDIA_WORKER_IMAGE=ghcr.io/knotplane/media-worker@sha256:$DIGEST
+KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/$host_sha/knotplane-host
+KNOTPLANE_HOST_COMMAND_SHA256=$host_sha
+EOF
+  cat > "$fixture_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+output=''
+url=''
+while (($#)); do
+  case $1 in
+    --output) output=$2; shift 2 ;;
+    --proto|--resolve|--connect-to) shift 2 ;;
+    --fail|--show-error|--silent|--location|--tlsv1.2|--noproxy) shift ;;
+    https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+case $url in
+  */images.env) cp "$KNOTPLANE_TEST_MANIFEST" "$output" ;;
+  */compose.release.yaml) cp "$KNOTPLANE_TEST_COMPOSE" "$output" ;;
+  */knotplane-host) cp "$KNOTPLANE_TEST_HOST_COMMAND" "$output" ;;
+  *) printf 'unexpected fixture curl URL: %s\n' "$url" >&2; exit 64 ;;
+esac
+EOF
+  cat > "$fixture_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+case " $* " in
+  *' ps -aq '*|*' volume ls '*) exit 0 ;;
+  *' compose version '*) printf '%s\n' 'Docker Compose version v2'; exit 0 ;;
+  *' ps --services --status running '*) printf '%s\n' control agent ingress; exit 0 ;;
+  *' exec -T control test -s /data/setup-token '*) exit 0 ;;
+  *' exec -T control sh -c '*) printf '%s' 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef'; exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$fixture_bin/id" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' 0
+EOF
+  cat > "$fixture_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' x86_64
+EOF
+  cat > "$fixture_bin/ip" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "2: eth0    inet ${KNOTPLANE_TEST_IP}/32 scope global"
+EOF
+  cat > "$fixture_bin/ss" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod 0755 "$fixture_bin"/*
+  sed \
+    -e "s#readonly INSTALL_ROOT=\"/opt/knotplane\"#readonly INSTALL_ROOT=\"$fixture_install\"#" \
+    -e "s#readonly CONFIG_ROOT=\"/etc/knotplane\"#readonly CONFIG_ROOT=\"$fixture_config\"#" \
+    -e "s#/usr/local/bin/knotplane-host#$fixture_bin/knotplane-host#g" \
+    -e 's#local os_release="/etc/os-release" distro version#local os_release="${KNOTPLANE_OS_RELEASE_FILE:-/etc/os-release}" distro version#' \
+    "$INSTALLER" > "$fixture_installer"
+  chmod 0700 "$fixture_installer"
+}
+
+run_fresh_main() {
+  PATH="$fixture_bin:$PATH" \
+  KNOTPLANE_OS_RELEASE_FILE="$fixture_os" \
+  KNOTPLANE_TEST_MANIFEST="$fixture_manifest" \
+  KNOTPLANE_TEST_COMPOSE="$fixture_compose" \
+  KNOTPLANE_TEST_HOST_COMMAND="$fixture_host_command" \
+  KNOTPLANE_TEST_IP="$1" \
+  KNOTPLANE_INSTALLER_TEST_MODE=1 \
+    bash "$fixture_installer" --skip-resource-check "${@:2}" > "$fixture_root/output" 2>&1
+}
+
+test_fresh_main_network_modes() {
+  make_main_fixture
+  run_fresh_main 8.8.8.8 || fail "fresh automatic public installation failed: $(<"$fixture_root/output")"
+  grep -Fqx 'KNOTPLANE_ADMIN_IP=8.8.8.8' "$fixture_config/host.env" || fail "fresh public install did not persist its admin IP"
+  grep -Fqx 'KNOTPLANE_HTTP_PORT=80' "$fixture_config/host.env" || fail "fresh public install did not select port 80"
+  grep -Fqx 'KNOTPLANE_ROUTE_BIND=0.0.0.0' "$fixture_config/host.env" || fail "fresh public install did not expose ingress"
+  [[ $(<"$fixture_root/output") != *'token='* ]] || fail "fresh non-interactive public install leaked a setup token"
+  cleanup_fixture_environment
+
+  make_main_fixture
+  run_fresh_main 8.8.8.8 --local-only || fail "fresh local-only installation failed: $(<"$fixture_root/output")"
+  if grep -Fq 'KNOTPLANE_ADMIN_IP=' "$fixture_config/host.env"; then fail "local-only install persisted a public admin IP"; fi
+  grep -Fqx 'KNOTPLANE_HTTP_PORT=8080' "$fixture_config/host.env" || fail "local-only install did not retain loopback HTTP port"
+  grep -Fqx 'KNOTPLANE_ROUTE_BIND=127.0.0.1' "$fixture_config/host.env" || fail "local-only install exposed ingress"
+  cleanup_fixture_environment
+  pass "fresh main installs complete in automatic public and explicit local modes"
+}
+
 test_stdin_invocation() {
   make_fixture_environment
   make_manifest "$fixture_manifest" "ghcr.io/knotplane/control@sha256:$DIGEST"
@@ -293,6 +408,7 @@ test_public_ipv4_selection
 test_network_options
 test_direct_interface_detection
 test_dry_run
+test_fresh_main_network_modes
 test_stdin_invocation
 test_rejects_invalid_image
 test_manifest_contract
