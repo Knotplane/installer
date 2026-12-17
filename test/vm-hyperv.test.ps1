@@ -63,7 +63,8 @@ function Test-Failure($pattern, $params) {
 $fixture = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 $iso = Join-Path $fixture 'fixture iso.iso'
 New-Item -ItemType File -Path $iso | Out-Null
-$launcher = [scriptblock]::Create((Get-Content -LiteralPath $file -Raw) -replace '(?im)^#Requires -RunAsAdministrator\s*', '')
+$fixtureScript = (Get-Content -LiteralPath $file -Raw) -replace '(?im)^#Requires -RunAsAdministrator\s*', ''
+$launcher = [scriptblock]::Create($fixtureScript)
 $base = @{ IsoPath = $iso; SwitchName = 'Fixture Switch'; VmName = 'TestVM' }
 $script:Calls = [System.Collections.Generic.List[string]]::new()
 $script:VmExists = $false
