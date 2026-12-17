@@ -28,24 +28,15 @@ curl -fsSL https://knotplane.tah5882.dev/install.sh | sudo bash
 The download-and-inspect form above is preferred: it lets you verify the exact
 script bytes before giving them root privileges.
 
-The installer reads a small release manifest from the same HTTPS origin. That
-manifest supplies a full Git commit ID, an HTTPS source archive URL, and the
-archive SHA-256. The archive is verified before extraction and is built locally
-with the release's `compose.yaml`.
+The installer reads a small image manifest from the same HTTPS origin. It
+contains a stable release version, SHA-256-pinned GHCR image references, a
+checksum-addressed Compose file, and a checksum-addressed host command. The
+VPS downloads those finished images. It does not clone Core or build Docker
+images locally.
 
-For an explicit release, supply all three values. This is useful for testing
-and for an independent release mirror.
-
-```bash
-sudo bash install.sh \
-  --core-ref FULL_GIT_COMMIT \
-  --source-url https://codeload.github.com/Knotplane/core/tar.gz/FULL_GIT_COMMIT \
-  --source-sha256 ARCHIVE_SHA256
-```
-
-`--dry-run` validates platform and release inputs without downloading files,
-installing packages, or changing the host. `--skip-resource-check` is intended
-only for constrained test environments.
+`--dry-run` reads and validates the image manifest, then validates the platform
+without installing packages, pulling images, or changing the host.
+`--skip-resource-check` is intended only for constrained test environments.
 
 ## Host layout
 
@@ -68,34 +59,35 @@ The management interface remains bound to `127.0.0.1:4310`. From a workstation
 use `ssh -L 4310:127.0.0.1:4310 USER@SERVER`, then visit
 `http://localhost:4310`. `sudo knotplane-host setup-token` retrieves the
 one-time token directly on the server. The installer itself never prints it.
+Keep the terminal running that owns the SSH tunnel. If you already connected
+with that command, use the existing tunnel and do not open a second one.
 
 The Agent needs access to the Docker socket to manage workloads. Use a host
 dedicated to Knotplane or an appropriately isolated Docker daemon.
 
-## Release manifest
+## Image release manifest
 
-The public host serves `releases/stable.env` with exactly these entries:
+The public host serves `releases/images.env` with exactly these entries:
 
 ```text
-KNOTPLANE_CORE_REF=<40-or-64-lowercase-hex-commit>
-KNOTPLANE_CORE_SOURCE_URL=https://...
-KNOTPLANE_CORE_SOURCE_SHA256=<64-lowercase-hex-digest>
+KNOTPLANE_VERSION=vMAJOR.MINOR.PATCH
+KNOTPLANE_COMPOSE_SHA256=<64-lowercase-hex-digest>
+KNOTPLANE_CONTROL_IMAGE=ghcr.io/knotplane/control@sha256:<64-lowercase-hex-digest>
+KNOTPLANE_AGENT_IMAGE=ghcr.io/knotplane/agent@sha256:<64-lowercase-hex-digest>
+KNOTPLANE_MEDIA_WORKER_IMAGE=ghcr.io/knotplane/media-worker@sha256:<64-lowercase-hex-digest>
 KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/<host-command-sha256>/knotplane-host
 KNOTPLANE_HOST_COMMAND_SHA256=<64-lowercase-hex-digest>
 ```
 
-Release automation must create the source archive from the fixed Git commit and
-compute its checksum before publishing the manifest. It publishes the host
-command under its own checksum-addressed URL. The installer treats the manifest
-as data, never a shell file, and verifies both downloads before extracting or
-installing them. Release tags and manifests must not be overwritten.
+Release automation publishes a multi-architecture GHCR image set first, records
+its immutable digests, then publishes the manifest and checksum-addressed
+Compose file. The installer treats the manifest as data, never a shell file,
+and verifies every downloaded non-image file before use. Release tags and
+manifests must not be overwritten.
 
 ## Development checks
 
 ```bash
 bash test/install.test.sh
-bash install.sh --dry-run --skip-resource-check \
-  --core-ref 0123456789abcdef0123456789abcdef01234567 \
-  --source-url https://codeload.github.com/Knotplane/core/tar.gz/0123456789abcdef0123456789abcdef01234567 \
-  --source-sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+bash install.sh --dry-run --skip-resource-check
 ```

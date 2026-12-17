@@ -16,19 +16,54 @@ sudo knotplane-host status
 sudo knotplane-host doctor
 sudo knotplane-host restart
 sudo knotplane-host setup-token
-sudo knotplane-host update --url https://codeload.github.com/Knotplane/core/tar.gz/COMMIT --sha256 SHA256 --release-id COMMIT
+sudo knotplane-host update
 sudo knotplane-host rollback
 sudo knotplane-host backup
 ```
 
-`update` accepts only an HTTPS `Knotplane/core` archive URL and verifies its
-SHA-256 before extraction. It builds the new source release before switching
-the active release link. `rollback` activates a retained release without
-removing named volumes. Images are tagged with that retained release ID (for
-example, `knotplane/control:<release-id>`), so rollback never points Compose
-at an image tag from a newer release. If a new release fails its Control API
-health check or Compose startup, the previous tagged release is started again
-without removing volumes and `current` is left unchanged.
+`update` fetches the official `images.env`, verifies its checksum-addressed
+Compose definition, pulls the immutable GHCR image digests for Control, Agent,
+the media worker, and ensures the ingress image is present before activation.
+It does not build images on the host. Each retained GHCR release keeps its own
+`images.env` and Compose file, so `rollback` reuses the exact image digests
+that were previously verified. A retained image is used directly, so rollback
+does not need a registry connection when the images are already local. If a
+new release fails its Control API health check or Compose startup, the previous
+release is started again without removing volumes and `current` is left
+unchanged.
+
+## Migrating an existing source installation
+
+An installation created before the GHCR release needs the current host command
+before its first no-argument `update`. Download the manifest as data, verify
+the checksum-addressed command, then replace the root-owned command:
+
+```bash
+curl --fail --show-error --location https://knotplane.tah5882.dev/releases/images.env \
+  --output /tmp/knotplane-images.env
+host_url=$(awk -F= '$1 == "KNOTPLANE_HOST_COMMAND_URL" { print $2 }' /tmp/knotplane-images.env)
+host_sha=$(awk -F= '$1 == "KNOTPLANE_HOST_COMMAND_SHA256" { print $2 }' /tmp/knotplane-images.env)
+curl --fail --show-error --location "$host_url" --output /tmp/knotplane-host
+printf '%s  %s\n' "$host_sha" /tmp/knotplane-host | sha256sum --check --status
+sudo install -m 0755 /tmp/knotplane-host /usr/local/bin/knotplane-host
+sudo knotplane-host update
+```
+
+The old source release stays retained. `sudo knotplane-host rollback` can still
+return to it while its images remain on the host.
+
+Existing source installations remain supported. To install a reviewed source
+archive as a retained legacy release, provide all three fixed values:
+
+```bash
+sudo knotplane-host update \
+  --url https://codeload.github.com/Knotplane/core/tar.gz/COMMIT \
+  --sha256 SHA256 \
+  --release-id COMMIT
+```
+
+That legacy path builds on the host and can be rolled back alongside GHCR
+releases.
 
 `setup-token` prints the one-time owner setup token only to the terminal of a
 root operator on the server. It is never printed by the installer or written

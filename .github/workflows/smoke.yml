@@ -8,8 +8,17 @@ permissions:
 
 jobs:
   install:
-    runs-on: ubuntu-24.04
+    name: Install on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -19,15 +28,32 @@ jobs:
       - name: Verify and run the published installer
         run: |
           set -Eeuo pipefail
+          ! grep -Eq '(^|[[:space:]])(docker[[:space:]]+compose|docker)[[:space:]].*[[:space:]]build([[:space:]]|$)' install.sh
           curl --fail --show-error --location --proto '=https' --tlsv1.2 \
             https://knotplane.tah5882.dev/install.sh \
             --output /tmp/knotplane-install.sh
           cmp --silent install.sh /tmp/knotplane-install.sh
           cat /tmp/knotplane-install.sh | sudo bash
 
-      - name: Verify the installed host without exposing the setup token
+      - name: Verify immutable images and the installed host
         run: |
           set -Eeuo pipefail
+          curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+            https://knotplane.tah5882.dev/releases/images.env \
+            --output /tmp/images.env
+          test "$(wc -l < /tmp/images.env)" -eq 7
+          grep -Eq '^KNOTPLANE_VERSION=v[0-9]+\.[0-9]+\.[0-9]+$' /tmp/images.env
+          grep -Eq '^KNOTPLANE_COMPOSE_SHA256=[a-f0-9]{64}$' /tmp/images.env
+          control_image="$(awk -F= '$1 == "KNOTPLANE_CONTROL_IMAGE" { print $2 }' /tmp/images.env)"
+          agent_image="$(awk -F= '$1 == "KNOTPLANE_AGENT_IMAGE" { print $2 }' /tmp/images.env)"
+          media_image="$(awk -F= '$1 == "KNOTPLANE_MEDIA_WORKER_IMAGE" { print $2 }' /tmp/images.env)"
+          for image in "$control_image" "$agent_image" "$media_image"; do
+            [[ "$image" =~ ^ghcr\.io/knotplane/(control|agent|media-worker)@sha256:[a-f0-9]{64}$ ]]
+            sudo docker image inspect "$image" >/dev/null
+          done
+          sudo cmp --silent /tmp/images.env /opt/knotplane/current/images.env
+          test "$(sudo docker inspect --format '{{.Config.Image}}' knotplane-control-1)" = "$control_image"
+          test "$(sudo docker inspect --format '{{.Config.Image}}' knotplane-agent-1)" = "$agent_image"
           sudo knotplane-host doctor
           sudo knotplane-host status
           curl --fail --silent --show-error --max-time 10 \

@@ -6,6 +6,8 @@ IFS=$'\n\t'
 
 readonly PROGRAM_NAME="knotplane-host"
 readonly DEFAULT_ENV_FILE="/etc/knotplane/host.env"
+readonly DEFAULT_IMAGE_MANIFEST_URL="https://knotplane.tah5882.dev/releases/images.env"
+readonly RELEASE_ARTIFACT_ORIGIN="https://knotplane.tah5882.dev/releases"
 
 die() { printf '%s\n' "${PROGRAM_NAME}: $*" >&2; exit 1; }
 notice() { printf '%s\n' "${PROGRAM_NAME}: $*" >&2; }
@@ -19,8 +21,9 @@ Commands:
   doctor                  Check the Docker and Knotplane host prerequisites.
   restart                 Restart only Knotplane's Compose services.
   setup-token             Print the one-time setup token on this server.
-  update --url URL --sha256 HEX --release-id ID
-                          Download, verify, build and activate a new source release.
+  update [--url URL --sha256 HEX --release-id ID]
+                          Install the current verified GHCR release, or update from a
+                          fixed legacy Core source archive when all three options are set.
   rollback [--release-id ID]
                           Activate the previous or named retained source release.
   backup                  Save host configuration and a consistent Control SQLite copy.
@@ -38,6 +41,11 @@ require_root() {
 is_absolute_path() { [[ $1 == /* && $1 != *$'\n'* && $1 != *$'\r'* ]]; }
 is_identifier() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && $1 != . && $1 != .. ]]; }
 is_sha256() { [[ $1 =~ ^[a-f0-9]{64}$ ]]; }
+is_release_version() { [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+is_ghcr_image() {
+  local expected=$1 value=$2
+  [[ $value =~ ^ghcr\.io/knotplane/${expected}@sha256:[a-f0-9]{64}$ ]]
+}
 
 validate_release_archive() {
   local archive=$1
@@ -104,6 +112,53 @@ canonical_managed_path() {
   printf '%s/%s' "$parent" "$(basename -- "$path")"
 }
 
+release_manifest_value() {
+  local file=$1 expected=$2 value
+  value="$(awk -F= -v expected="$expected" '$1 == expected { if (seen++) exit 2; print substr($0, length(expected) + 2) }' "$file")" \
+    || die "release image manifest has duplicate $expected"
+  [[ -n $value ]] || die "release image manifest is missing $expected"
+  printf '%s' "$value"
+}
+
+read_release_image_manifest() {
+  local file=$1 line key value seen=' '
+  [[ -f $file && ! -L $file ]] || die "release image manifest is missing or unsafe"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == *=* ]] || die "release image manifest contains an invalid line"
+    key=${line%%=*}
+    value=${line#*=}
+    case $key in
+      KNOTPLANE_VERSION|KNOTPLANE_COMPOSE_SHA256|KNOTPLANE_CONTROL_IMAGE|KNOTPLANE_AGENT_IMAGE|KNOTPLANE_MEDIA_WORKER_IMAGE|KNOTPLANE_HOST_COMMAND_URL|KNOTPLANE_HOST_COMMAND_SHA256) ;;
+      *) die "release image manifest contains an unknown key: $key" ;;
+    esac
+    [[ $value != *[[:space:]]* && -n $value ]] || die "release image manifest contains an invalid value"
+    [[ $seen != *" $key "* ]] || die "release image manifest contains duplicate $key"
+    seen+="$key "
+  done < "$file"
+
+  RELEASE_VERSION="$(release_manifest_value "$file" KNOTPLANE_VERSION)"
+  RELEASE_COMPOSE_SHA256="$(release_manifest_value "$file" KNOTPLANE_COMPOSE_SHA256)"
+  RELEASE_CONTROL_IMAGE="$(release_manifest_value "$file" KNOTPLANE_CONTROL_IMAGE)"
+  RELEASE_AGENT_IMAGE="$(release_manifest_value "$file" KNOTPLANE_AGENT_IMAGE)"
+  RELEASE_MEDIA_WORKER_IMAGE="$(release_manifest_value "$file" KNOTPLANE_MEDIA_WORKER_IMAGE)"
+  RELEASE_HOST_COMMAND_URL="$(release_manifest_value "$file" KNOTPLANE_HOST_COMMAND_URL)"
+  RELEASE_HOST_COMMAND_SHA256="$(release_manifest_value "$file" KNOTPLANE_HOST_COMMAND_SHA256)"
+
+  is_release_version "$RELEASE_VERSION" || die "release image manifest has an invalid version"
+  is_sha256 "$RELEASE_COMPOSE_SHA256" || die "release image manifest has an invalid compose checksum"
+  is_ghcr_image control "$RELEASE_CONTROL_IMAGE" || die "release image manifest has an invalid Control image"
+  is_ghcr_image agent "$RELEASE_AGENT_IMAGE" || die "release image manifest has an invalid Agent image"
+  is_ghcr_image media-worker "$RELEASE_MEDIA_WORKER_IMAGE" || die "release image manifest has an invalid media-worker image"
+  [[ $RELEASE_HOST_COMMAND_URL == "${RELEASE_ARTIFACT_ORIGIN}/${RELEASE_HOST_COMMAND_SHA256}/knotplane-host" ]] \
+    || die "release image manifest has an invalid host command URL"
+  is_sha256 "$RELEASE_HOST_COMMAND_SHA256" || die "release image manifest has an invalid host command checksum"
+}
+
+is_prebuilt_release() {
+  local release_dir=$1
+  [[ -f "$release_dir/images.env" && ! -L "$release_dir/images.env" ]]
+}
+
 load_config() {
   [[ -f "$ENV_FILE" ]] || die "host configuration is missing at $ENV_FILE"
   [[ ! -L "$ENV_FILE" ]] || die "host configuration must not be a symlink"
@@ -147,10 +202,19 @@ compose_for_release() {
   shift
   release_dir=$(release_dir_for_id "$release_id")
   validate_release_directory "$release_dir"
-  KNOTPLANE_CONTROL_IMAGE="knotplane/control:${release_id}" \
-  KNOTPLANE_AGENT_IMAGE="knotplane/agent:${release_id}" \
-  KNOTPLANE_MEDIA_WORKER_IMAGE="knotplane/media-worker:${release_id}" \
-    docker compose --project-name "$KNOTPLANE_COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$release_dir/compose.yaml" "$@"
+  if is_prebuilt_release "$release_dir"; then
+    read_release_image_manifest "$release_dir/images.env"
+    KNOTPLANE_VERSION="$RELEASE_VERSION" \
+    KNOTPLANE_CONTROL_IMAGE="$RELEASE_CONTROL_IMAGE" \
+    KNOTPLANE_AGENT_IMAGE="$RELEASE_AGENT_IMAGE" \
+    KNOTPLANE_MEDIA_WORKER_IMAGE="$RELEASE_MEDIA_WORKER_IMAGE" \
+      docker compose --project-name "$KNOTPLANE_COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$release_dir/compose.yaml" "$@"
+  else
+    KNOTPLANE_CONTROL_IMAGE="knotplane/control:${release_id}" \
+    KNOTPLANE_AGENT_IMAGE="knotplane/agent:${release_id}" \
+    KNOTPLANE_MEDIA_WORKER_IMAGE="knotplane/media-worker:${release_id}" \
+      docker compose --project-name "$KNOTPLANE_COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$release_dir/compose.yaml" "$@"
+  fi
 }
 
 active_release_id() {
@@ -182,8 +246,15 @@ validate_release_directory() {
   is_absolute_path "$release_dir" || die "release directory must be absolute"
   path_is_within "$release_dir" "$RELEASES_DIR" || die "release directory is outside the managed releases directory"
   [[ ! -L $release_dir ]] || die "release directory must not be a symlink"
-  [[ -f "$release_dir/compose.yaml" && -f "$release_dir/Dockerfile" ]] || die "release directory is not a Knotplane core source checkout"
-  [[ -f "$release_dir/package.json" ]] || die "release directory is missing package.json"
+  [[ -f "$release_dir/compose.yaml" && ! -L "$release_dir/compose.yaml" ]] || die "release directory is missing a safe Compose file"
+  if is_prebuilt_release "$release_dir"; then
+    read_release_image_manifest "$release_dir/images.env"
+    [[ $(basename "$release_dir") == "$RELEASE_VERSION" ]] || die "prebuilt release directory does not match its version"
+    [[ $(sha256sum "$release_dir/compose.yaml" | awk '{print $1}') == "$RELEASE_COMPOSE_SHA256" ]] \
+      || die "prebuilt release Compose file does not match its verified checksum"
+  else
+    [[ -f "$release_dir/Dockerfile" && -f "$release_dir/package.json" ]] || die "release directory is not a Knotplane core source checkout"
+  fi
 }
 
 release_history_add() {
@@ -200,6 +271,41 @@ release_dir_for_id() {
   printf '%s/%s' "$RELEASES_DIR" "$release_id"
 }
 
+pull_image_if_missing() {
+  local image=$1
+  docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+}
+
+ensure_ingress_image() {
+  local release_id=$1 release_dir ingress_image
+  release_dir=$(release_dir_for_id "$release_id")
+  ingress_image=$(compose_for_release "$release_id" config --images ingress)
+  [[ $ingress_image != *$'\n'* && -n $ingress_image ]] || die "release Compose has an invalid ingress image"
+  if is_prebuilt_release "$release_dir"; then
+    [[ $ingress_image =~ ^traefik:v3\.8@sha256:[a-f0-9]{64}$ ]] \
+      || die "prebuilt release Compose must pin the ingress image by digest"
+  else
+    [[ $ingress_image =~ ^traefik:v3\.8(@sha256:[a-f0-9]{64})?$ ]] \
+      || die "source release Compose has an unsupported ingress image"
+  fi
+  pull_image_if_missing "$ingress_image"
+}
+
+source_images_are_cached() {
+  local release_id=$1
+  docker image inspect "knotplane/control:${release_id}" >/dev/null 2>&1 &&
+    docker image inspect "knotplane/agent:${release_id}" >/dev/null 2>&1 &&
+    docker image inspect "knotplane/media-worker:${release_id}" >/dev/null 2>&1
+}
+
+release_services_are_running() {
+  local release_id=$1 running service
+  running=$(compose_for_release "$release_id" ps --services --status running) || return 1
+  for service in control agent ingress; do
+    grep -Fxq "$service" <<<"$running" || return 1
+  done
+}
+
 activate_release() {
   local release_id=$1 previous_id='' release_dir
   release_dir=$(release_dir_for_id "$release_id")
@@ -209,12 +315,27 @@ activate_release() {
     previous_id=$(active_release_id)
   fi
   compose_for_release "$release_id" config --quiet
-  notice "building release $release_id"
-  compose_for_release "$release_id" build control agent
-  # The browser/media worker is intentionally on-demand, so it is not a
-  # Compose service. Build its local image alongside Control and Agent.
-  local media_image="knotplane/media-worker:${release_id}"
-  docker build --file "$release_dir/Dockerfile.media-worker" --tag "$media_image" "$release_dir"
+  if is_prebuilt_release "$release_dir"; then
+    read_release_image_manifest "$release_dir/images.env"
+    notice "checking verified GHCR images for $release_id"
+    pull_image_if_missing "$RELEASE_CONTROL_IMAGE"
+    pull_image_if_missing "$RELEASE_AGENT_IMAGE"
+    # This image is started by the Agent through the Docker API, outside the
+    # host Compose project, so Compose itself would not pull it.
+    pull_image_if_missing "$RELEASE_MEDIA_WORKER_IMAGE"
+  else
+    if source_images_are_cached "$release_id"; then
+      notice "using retained source images for $release_id"
+    else
+      notice "building source release $release_id"
+      compose_for_release "$release_id" build control agent
+      # The browser/media worker is intentionally on-demand, so it is not a
+      # Compose service. Build its local image alongside Control and Agent.
+      local media_image="knotplane/media-worker:${release_id}"
+      docker build --file "$release_dir/Dockerfile.media-worker" --tag "$media_image" "$release_dir"
+    fi
+  fi
+  ensure_ingress_image "$release_id"
   notice "starting release $release_id"
   if ! compose_for_release "$release_id" up --detach --no-build; then
     if [[ -n $previous_id ]]; then
@@ -224,7 +345,7 @@ activate_release() {
     fi
     die "release $release_id could not start; active release link was not changed"
   fi
-  if ! wait_for_control; then
+  if ! release_services_are_running "$release_id" || ! wait_for_control; then
     if [[ -n $previous_id ]]; then
       notice "release $release_id did not become ready; restoring $previous_id"
       compose_for_release "$previous_id" up --detach --no-build || true
@@ -279,8 +400,40 @@ fetch_release() {
   children=("$extracted"/*)
   shopt -u nullglob
   [[ ${#children[@]} -eq 1 && -d ${children[0]} ]] || die "release archive has an unexpected layout"
-  validate_release_directory "${children[0]}"
+  [[ -f "${children[0]}/compose.yaml" && -f "${children[0]}/Dockerfile" && -f "${children[0]}/package.json" ]] \
+    || die "release archive is not a Knotplane core source checkout"
   mv "${children[0]}" "$destination"
+  trap - RETURN
+  rm -rf -- "$temporary"
+  printf '%s\n' "$destination"
+}
+
+fetch_prebuilt_release() {
+  local temporary manifest compose calculated destination
+  temporary=$(mktemp -d "$KNOTPLANE_INSTALL_DIR/.download.XXXXXX")
+  trap 'rm -rf -- "$temporary"' RETURN
+  manifest="$temporary/images.env"
+  curl --fail --location --proto '=https' --tlsv1.2 --output "$manifest" "$DEFAULT_IMAGE_MANIFEST_URL"
+  read_release_image_manifest "$manifest"
+  destination=$(release_dir_for_id "$RELEASE_VERSION")
+  if [[ -e $destination ]]; then
+    validate_release_directory "$destination"
+    cmp --silent "$manifest" "$destination/images.env" \
+      || die "an existing release has a different verified manifest: $RELEASE_VERSION"
+    trap - RETURN
+    rm -rf -- "$temporary"
+    printf '%s\n' "$destination"
+    return
+  fi
+  compose="$temporary/compose.release.yaml"
+  curl --fail --location --proto '=https' --tlsv1.2 --output "$compose" \
+    "${RELEASE_ARTIFACT_ORIGIN}/${RELEASE_COMPOSE_SHA256}/compose.release.yaml"
+  calculated=$(sha256sum "$compose" | awk '{print $1}')
+  [[ $calculated == "$RELEASE_COMPOSE_SHA256" ]] || die "release Compose checksum does not match"
+  mkdir "$destination"
+  install -m 0644 "$manifest" "$destination/images.env"
+  install -m 0644 "$compose" "$destination/compose.yaml"
+  validate_release_directory "$destination"
   trap - RETURN
   rm -rf -- "$temporary"
   printf '%s\n' "$destination"
@@ -300,11 +453,7 @@ command_doctor() {
   validate_release_directory "$(active_release_dir)"
   docker compose version
   compose config --quiet
-  local running service
-  running=$(compose ps --services --status running)
-  for service in control agent ingress; do
-    grep -Fxq "$service" <<<"$running" || die "Knotplane $service service is not running"
-  done
+  release_services_are_running "$(active_release_id)" || die "not all Knotplane services are running"
   wait_for_control || die "Control API is unavailable"
   notice "host checks passed"
 }
@@ -337,10 +486,20 @@ command_update() {
       *) die "unknown update option: $1" ;;
     esac
   done
-  [[ -n $url && -n $sha && -n $release_id ]] || die "update requires --url, --sha256, and --release-id"
+  if [[ -n $url$sha$release_id ]] && [[ -z $url || -z $sha || -z $release_id ]]; then
+    die "legacy source update requires --url, --sha256, and --release-id together"
+  fi
   load_config
   require_root
-  fetch_release "$url" "$sha" "$release_id" >/dev/null
+  if [[ -n $url ]]; then
+    fetch_release "$url" "$sha" "$release_id" >/dev/null
+  else
+    fetch_prebuilt_release >/dev/null
+    # The manifest supplies the verified release identifier. Read it only from
+    # the staged release directory after checksum verification.
+    read_release_image_manifest "$(release_dir_for_id "$RELEASE_VERSION")/images.env"
+    release_id="$RELEASE_VERSION"
+  fi
   activate_release "$release_id"
 }
 
@@ -377,6 +536,9 @@ command_backup() {
   cp --preserve=mode "$ENV_FILE" "$destination/host.env"
   [[ -f "$HISTORY_FILE" ]] && cp --preserve=mode "$HISTORY_FILE" "$destination/releases.history"
   cp "$(active_release_dir)/compose.yaml" "$destination/compose.yaml"
+  if is_prebuilt_release "$(active_release_dir)"; then
+    cp "$(active_release_dir)/images.env" "$destination/images.env"
+  fi
   sqlite_name="installer-control-${stamp}.sqlite"
   container=$(compose ps -q control)
   [[ -n $container ]] || die "Control container is not running"

@@ -26,19 +26,38 @@ cat > "$mock_bin/docker" <<'EOF'
 set -Eeuo pipefail
 printf '%s\n' "$*" >> "${KNOTPLANE_TEST_LOG:?}"
 if [[ $1 == info ]]; then exit 0; fi
+if [[ $1 == image && $2 == inspect ]]; then
+  # Simulate an old mutable tag that must not satisfy a digest-pinned release.
+  [[ ${3:-} == traefik:v3.8 ]] && exit 0
+  [[ -f ${KNOTPLANE_TEST_CACHE_READY:?} ]] && exit 0
+  exit 1
+fi
 if [[ $1 == compose && $* == *' version'* ]]; then echo 'Docker Compose version v2'; exit 0; fi
+if [[ $1 == compose && $* == *' config --images ingress'* ]]; then
+  printf '%s\n' 'traefik:v3.8@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  exit 0
+fi
 if [[ $1 == compose && $* == *' --services --status running'* ]]; then printf '%s\n' control agent ingress; exit 0; fi
 if [[ $1 == compose && $* == *' ps -q control'* ]]; then echo control-id; exit 0; fi
 if [[ $1 == cp ]]; then touch "${@: -1}"; exit 0; fi
 exit 0
 EOF
-chmod +x "$mock_bin/docker" "$mock_bin/curl"
+cat > "$mock_bin/mv" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == -Tf ]]; then
+  rm -f -- "$3"
+  exec /bin/mv "$2" "$3"
+fi
+exec /bin/mv "$@"
+EOF
+chmod +x "$mock_bin/docker" "$mock_bin/curl" "$mock_bin/mv"
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export PATH="$mock_bin:$PATH"
 export KNOTPLANE_HOST_ENV="$host_env"
 export KNOTPLANE_HOST_TEST_MODE=1
 export KNOTPLANE_TEST_LOG="$test_root/docker.log"
+export KNOTPLANE_TEST_CACHE_READY="$test_root/images-cached"
 
 "$script_dir/knotplane-host" doctor
 grep -Fq 'config --quiet' "$KNOTPLANE_TEST_LOG"
@@ -84,7 +103,73 @@ ln -s src/bundled/templates/starters/demo "$archive_root/demo"
 valid_archive="$test_root/valid-core.tar.gz"
 tar -czf "$valid_archive" -C "$test_root" "$(basename "$archive_root")"
 KNOTPLANE_HOST_LIBRARY=1 source "$script_dir/knotplane-host"
+load_config
 validate_release_archive "$valid_archive"
+
+prebuilt_dir="$RELEASES_DIR/v0.1.0"
+mkdir -p "$prebuilt_dir"
+printf 'name: knotplane\n' > "$prebuilt_dir/compose.yaml"
+compose_sha=$(sha256sum "$prebuilt_dir/compose.yaml" | awk '{print $1}')
+control_sha=1111111111111111111111111111111111111111111111111111111111111111
+agent_sha=2222222222222222222222222222222222222222222222222222222222222222
+media_sha=3333333333333333333333333333333333333333333333333333333333333333
+host_sha=4444444444444444444444444444444444444444444444444444444444444444
+cat > "$prebuilt_dir/images.env" <<EOF
+KNOTPLANE_VERSION=v0.1.0
+KNOTPLANE_COMPOSE_SHA256=$compose_sha
+KNOTPLANE_CONTROL_IMAGE=ghcr.io/knotplane/control@sha256:$control_sha
+KNOTPLANE_AGENT_IMAGE=ghcr.io/knotplane/agent@sha256:$agent_sha
+KNOTPLANE_MEDIA_WORKER_IMAGE=ghcr.io/knotplane/media-worker@sha256:$media_sha
+KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/$host_sha/knotplane-host
+KNOTPLANE_HOST_COMMAND_SHA256=$host_sha
+EOF
+validate_release_directory "$prebuilt_dir"
+activate_release v0.1.0
+grep -Fq "pull ghcr.io/knotplane/control@sha256:$control_sha" "$KNOTPLANE_TEST_LOG"
+grep -Fq "pull ghcr.io/knotplane/agent@sha256:$agent_sha" "$KNOTPLANE_TEST_LOG"
+grep -Fq "pull ghcr.io/knotplane/media-worker@sha256:$media_sha" "$KNOTPLANE_TEST_LOG"
+grep -Fq 'pull traefik:v3.8@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$KNOTPLANE_TEST_LOG"
+if grep -Fq ' build ' "$KNOTPLANE_TEST_LOG"; then
+  echo 'prebuilt releases must not build images on the host' >&2
+  exit 1
+fi
+
+log_before=$(wc -l < "$KNOTPLANE_TEST_LOG")
+touch "$KNOTPLANE_TEST_CACHE_READY"
+require_root() { :; }
+command_rollback --release-id first
+rollback_log="$test_root/rollback.log"
+sed -n "$((log_before + 1)),\$p" "$KNOTPLANE_TEST_LOG" > "$rollback_log"
+grep -Fq 'compose' "$rollback_log"
+grep -Fq 'up --detach --no-build' "$rollback_log"
+if grep -Eq '(^| )pull |(^| )build ' "$rollback_log"; then
+  echo 'rollback should use cached source and ingress images without network or build' >&2
+  exit 1
+fi
+
+log_before=$(wc -l < "$KNOTPLANE_TEST_LOG")
+command_rollback --release-id v0.1.0
+prebuilt_rollback_log="$test_root/prebuilt-rollback.log"
+sed -n "$((log_before + 1)),\$p" "$KNOTPLANE_TEST_LOG" > "$prebuilt_rollback_log"
+grep -Fq 'up --detach --no-build' "$prebuilt_rollback_log"
+if grep -Eq '(^| )pull |(^| )build ' "$prebuilt_rollback_log"; then
+  echo 'rollback should use cached GHCR images without network or build' >&2
+  exit 1
+fi
+
+sed -i.bak 's#KNOTPLANE_VERSION=v0.1.0#KNOTPLANE_VERSION=v0.1.0-preview#' "$prebuilt_dir/images.env"
+if (validate_release_directory "$prebuilt_dir") >/dev/null 2>&1; then
+  echo 'prebuilt release versions must use the publisher stable-version syntax' >&2
+  exit 1
+fi
+mv "$prebuilt_dir/images.env.bak" "$prebuilt_dir/images.env"
+
+sed -i.bak 's#KNOTPLANE_VERSION=v0.1.0#KNOTPLANE_VERSION=v9.9.9#' "$prebuilt_dir/images.env"
+if (validate_release_directory "$prebuilt_dir") >/dev/null 2>&1; then
+  echo 'prebuilt release directory must match its immutable manifest version' >&2
+  exit 1
+fi
+mv "$prebuilt_dir/images.env.bak" "$prebuilt_dir/images.env"
 
 rm "$archive_root/demo"
 ln -s ../../etc "$archive_root/demo"
