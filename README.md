@@ -8,13 +8,20 @@ repository is developed.
 
 | Path | Prerequisites |
 | --- | --- |
-| Automatic Docker setup | Ubuntu 22.04, 24.04 or 26.04; Debian 12 or 13. An exact OS/version match selects the corresponding Docker APT repository. |
+| Automatic setup (APT) | Ubuntu 22.04, 24.04 or 26.04; Debian 12 or 13. Uses the matching official Docker APT repository. |
+| Automatic setup (RPM/DNF) | AlmaLinux, Rocky Linux, RHEL and Oracle Linux 8/9/10; CentOS Stream 9/10; Fedora 43/44/45. Uses the matching official Docker RPM repository. |
 | Existing Docker (opt-in) | AMD64/ARM64 Linux, standard GNU host tools, a running local rootful Docker Engine using `/var/run/docker.sock` (or `/run/docker.sock`), and the Compose plugin. Use `--skip-docker-install`. |
 
 The existing-Docker path does not install packages or start/reconfigure Docker.
 It is not a guarantee that every distribution has been tested in a real
-deployment. Docker Desktop on macOS/Windows and remote or rootless daemons
+deployment. The table lists installer targets, not a claim of real-VM validation for every version and architecture. Docker Desktop on macOS/Windows and remote or rootless daemons
 are not supported by this host installer.
+
+On RPM targets, the installer validates Docker's published signing-key
+fingerprint and enables package signature checks. It does not remove conflicting
+packages or disable SELinux/firewalld. If Docker packaging conflicts are reported,
+review the host first; the existing-Docker path is an alternative for a host
+already running Docker Engine and Compose.
 
 ## Installation model
 

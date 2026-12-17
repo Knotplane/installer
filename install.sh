@@ -26,6 +26,9 @@ SKIP_DOCKER_INSTALL=0
 HOST_PLATFORM=""
 DOCKER_APT_DISTRO=""
 DOCKER_APT_SUITE=""
+DOCKER_RPM_DISTRO=""
+DOCKER_RPM_RELEASE=""
+HOST_ARCH=""
 SKIP_RESOURCE_CHECK=0
 NETWORK_MODE="auto"
 PUBLIC_IP=""
@@ -79,7 +82,9 @@ usage() {
 Usage: install.sh [options]
 
 Installs a fixed Knotplane image release on AMD64/ARM64 Linux.
-Automatic Docker setup: Ubuntu 22.04/24.04/26.04 or Debian 12/13.
+Automatic Docker setup: Ubuntu 22.04/24.04/26.04, Debian 12/13,
+Rocky Linux/AlmaLinux/RHEL/Oracle Linux 8/9/10, CentOS Stream 9/10,
+and Fedora 43/44/45.
 Other Linux hosts can opt in with an existing local Docker Engine and Compose.
 
 Options:
@@ -210,7 +215,8 @@ compose_url() { printf '%s/%s/compose.release.yaml' "$RELEASE_ORIGIN" "$KNOTPLAN
 detect_platform() {
   local os_release="/etc/os-release" distro version
   [[ "$(uname -s)" == Linux ]] || fail "Knotplane requires a Linux host"
-  case "$(uname -m)" in x86_64|aarch64) ;; *) fail "only AMD64 and ARM64 are supported" ;; esac
+  HOST_ARCH="$(uname -m)"
+  case "$HOST_ARCH" in x86_64|aarch64) ;; *) fail "only AMD64 and ARM64 are supported" ;; esac
   if ((DRY_RUN)) && [[ -n "${KNOTPLANE_OS_RELEASE_FILE:-}" ]]; then os_release="$KNOTPLANE_OS_RELEASE_FILE"; fi
   distro=""; version=""
   if [[ -r "$os_release" ]]; then
@@ -218,22 +224,36 @@ detect_platform() {
     version="$(awk -F= '$1 == "VERSION_ID" { value=substr($0,12); gsub(/^"|"$/, "", value); print value; exit }' "$os_release")"
   fi
 
-  # Only fixed, explicitly supported distribution/suite pairs reach APT.
-  # Never source /etc/os-release or interpolate its raw values into an APT URL.
+  # Only fixed distribution/suite pairs reach a package repository. Treat
+  # os-release as data; never source it or interpolate unvalidated values.
   DOCKER_APT_DISTRO=""; DOCKER_APT_SUITE=""
+  DOCKER_RPM_DISTRO=""; DOCKER_RPM_RELEASE=""
   case "$distro:$version" in
     ubuntu:22.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=jammy ;;
     ubuntu:24.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=noble ;;
     ubuntu:26.04) DOCKER_APT_DISTRO=ubuntu; DOCKER_APT_SUITE=resolute ;;
     debian:12) DOCKER_APT_DISTRO=debian; DOCKER_APT_SUITE=bookworm ;;
     debian:13) DOCKER_APT_DISTRO=debian; DOCKER_APT_SUITE=trixie ;;
+    centos:9|centos:10) DOCKER_RPM_DISTRO=centos; DOCKER_RPM_RELEASE="$version" ;;
+    fedora:43|fedora:44|fedora:45) DOCKER_RPM_DISTRO=fedora; DOCKER_RPM_RELEASE="$version" ;;
   esac
+  if [[ "$version" =~ ^(8|9|10)(\.[0-9]+)*$ ]]; then
+    case "$distro" in
+      almalinux) DOCKER_RPM_DISTRO=alma ;;
+      rocky) DOCKER_RPM_DISTRO=rocky ;;
+      rhel) DOCKER_RPM_DISTRO=rhel ;;
+      ol) DOCKER_RPM_DISTRO=oracle ;;
+    esac
+    if [[ -n "$DOCKER_RPM_DISTRO" && -z "$DOCKER_RPM_RELEASE" ]]; then
+      DOCKER_RPM_RELEASE="${version%%.*}"
+    fi
+  fi
   if ((SKIP_DOCKER_INSTALL)); then
     HOST_PLATFORM="Linux (existing Docker)"
-  elif [[ -n "$DOCKER_APT_SUITE" ]]; then
-    HOST_PLATFORM="$DOCKER_APT_DISTRO $version"
+  elif [[ -n "$DOCKER_APT_SUITE" || -n "$DOCKER_RPM_RELEASE" ]]; then
+    HOST_PLATFORM="$distro $version"
   else
-    fail "automatic Docker installation supports Ubuntu 22.04/24.04/26.04 and Debian 12/13; for another Linux host, install Docker Engine and Compose first and pass --skip-docker-install"
+    fail "automatic Docker installation is not available on this distribution/version; install local Docker Engine and Compose first and pass --skip-docker-install"
   fi
 }
 
@@ -276,10 +296,8 @@ check_resources() {
 
 run() { if ((DRY_RUN)); then printf '[dry-run]'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
-install_docker() {
+install_docker_apt() {
   local docker_repo
-  if ((SKIP_DOCKER_INSTALL)); then return 0; fi
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then return 0; fi
   docker_repo="https://download.docker.com/linux/${DOCKER_APT_DISTRO}"
   say "Installing Docker Engine and Compose from $docker_repo ($DOCKER_APT_SUITE)"
   run apt-get update; run apt-get install -y ca-certificates curl gnupg; run install -m 0755 -d /etc/apt/keyrings
@@ -290,6 +308,78 @@ install_docker() {
   fi
   run apt-get update; run apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   if ((!DRY_RUN)); then systemctl enable --now docker; fi
+}
+
+docker_rpm_baseurl() {
+  printf 'https://download.docker.com/linux/%s/%s/%s/stable' \
+    "$DOCKER_RPM_DISTRO" "$DOCKER_RPM_RELEASE" "$HOST_ARCH"
+}
+
+render_docker_rpm_repo() {
+  local key_path="$1"
+  cat <<EOF
+[knotplane-docker-ce-stable]
+name=Docker CE Stable (Knotplane)
+baseurl=$(docker_rpm_baseurl)
+enabled=1
+gpgcheck=1
+gpgkey=file://$key_path
+sslverify=1
+EOF
+}
+
+verify_docker_rpm_key() {
+  # Accept exactly one primary key, pinned to Docker's published fingerprint.
+  local key_file="$1" gpg_home="$2"
+  gpg --homedir "$gpg_home" --batch --with-colons --show-keys "$key_file" \
+    | awk -F: '
+      /^pub:/ { keys++; primary=1 }
+      /^sub:/ { primary=0 }
+      /^fpr:/ && primary { if ($10 == "060A61C51B558A7F742B77AAC52FEB6B621E9F35") matches++; primary=0 }
+      END { exit !(keys == 1 && matches == 1) }
+    '
+}
+
+install_docker_rpm() (
+  local docker_repo stage key_path repo_path
+  key_path=/etc/pki/rpm-gpg/RPM-GPG-KEY-knotplane-docker
+  repo_path=/etc/yum.repos.d/knotplane-docker-ce.repo
+  docker_repo="https://download.docker.com/linux/$DOCKER_RPM_DISTRO"
+  say "Installing Docker Engine and Compose from $(docker_rpm_baseurl)"
+  command -v dnf >/dev/null 2>&1 || fail "dnf is required for Docker setup on this Linux distribution"
+  if [[ -L "$key_path" || -L "$repo_path" ]]; then
+    fail "the Knotplane Docker RPM setup paths must not be symbolic links"
+  fi
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  render_docker_rpm_repo "$key_path" > "$stage/docker.repo"
+  if [[ -e "$repo_path" ]] && ! cmp -s "$repo_path" "$stage/docker.repo"; then
+    fail "existing Knotplane Docker RPM repository differs; review it or use --skip-docker-install"
+  fi
+
+  # Fetch the key over HTTPS and pin it before allowing DNF to trust packages.
+  # Do not remove conflicting packages or disable SELinux/firewalld.
+  dnf -y install ca-certificates gnupg2
+  curl --fail --show-error --silent --location --proto '=https' --tlsv1.2 "$docker_repo/gpg" --output "$stage/docker.asc"
+  install -m 0700 -d "$stage/gnupg"
+  verify_docker_rpm_key "$stage/docker.asc" "$stage/gnupg" || fail "Docker RPM signing-key fingerprint did not match"
+  if [[ -e "$key_path" ]] && ! cmp -s "$key_path" "$stage/docker.asc"; then
+    fail "existing Knotplane Docker RPM signing key differs; review it or use --skip-docker-install"
+  fi
+  install -m 0755 -d /etc/pki/rpm-gpg /etc/yum.repos.d
+  if [[ ! -e "$key_path" ]]; then install -m 0644 "$stage/docker.asc" "$key_path"; fi
+  if [[ ! -e "$repo_path" ]]; then install -m 0644 "$stage/docker.repo" "$repo_path"; fi
+  dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker
+)
+
+install_docker() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then return 0; fi
+  if [[ -n "$DOCKER_RPM_RELEASE" ]]; then
+    install_docker_rpm
+  else
+    install_docker_apt
+  fi
 }
 
 safe_root_owned_path() {
@@ -536,6 +626,8 @@ main() {
     say "Validated $HOST_PLATFORM, $(uname -m), and immutable GHCR release $(release_id)"
     if ((SKIP_DOCKER_INSTALL)); then
       say "Would reuse Docker without installing packages or changing the daemon"
+    elif [[ -n "$DOCKER_RPM_RELEASE" ]]; then
+      say "Would install Docker from $(docker_rpm_baseurl) if needed"
     else
       say "Would install Docker from https://download.docker.com/linux/$DOCKER_APT_DISTRO ($DOCKER_APT_SUITE) if needed"
     fi
