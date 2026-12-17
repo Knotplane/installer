@@ -1,8 +1,27 @@
 # Knotplane installer
 
 This repository installs and operates a single-host Knotplane deployment on
-Ubuntu 24.04 for AMD64 and ARM64 hosts. It does not install into the computer
-where this repository is developed.
+AMD64 and ARM64 Linux hosts. It does not install into the computer where this
+repository is developed.
+
+## Linux installation paths
+
+| Path | Prerequisites |
+| --- | --- |
+| Automatic setup (APT) | Ubuntu 22.04, 24.04 or 26.04; Debian 12 or 13. Uses the matching official Docker APT repository. |
+| Automatic setup (RPM/DNF) | AlmaLinux, Rocky Linux, RHEL and Oracle Linux 8/9/10; CentOS Stream 9/10; Fedora 43/44/45. Uses the matching official Docker RPM repository. |
+| Existing Docker (opt-in) | AMD64/ARM64 Linux, standard GNU host tools, a running local rootful Docker Engine using `/var/run/docker.sock` (or `/run/docker.sock`), and the Compose plugin. Use `--skip-docker-install`. |
+
+The existing-Docker path does not install packages or start/reconfigure Docker.
+It is not a guarantee that every distribution has been tested in a real
+deployment. The table lists installer targets, not a claim of real-VM validation for every version and architecture. Docker Desktop on macOS/Windows and remote or rootless daemons
+are not supported by this host installer.
+
+On RPM targets, the installer validates Docker's published signing-key
+fingerprint and enables package signature checks. It does not remove conflicting
+packages or disable SELinux/firewalld. If Docker packaging conflicts are reported,
+review the host first; the existing-Docker path is an alternative for a host
+already running Docker Engine and Compose.
 
 ## Installation model
 
@@ -18,7 +37,7 @@ curl --fail --show-error --location --proto '=https' --tlsv1.2 \
 sudo bash /tmp/knotplane-install.sh
 ```
 
-For a new Ubuntu 24.04 server where you accept the trade-off, the short form
+For a fresh host with an automatic Docker setup path, the short form
 is also supported:
 
 ```bash
@@ -34,8 +53,14 @@ checksum-addressed Compose file, and a checksum-addressed host command. The
 VPS downloads those finished images. It does not clone Core or build Docker
 images locally.
 
-`--dry-run` reads and validates the image manifest, then validates the platform
+Use `--check` (an alias for `--dry-run`) to validate platform and release inputs
 without installing packages, pulling images, or changing the host.
+In existing-Docker mode it also checks that Compose and the daemon are usable:
+
+```bash
+sudo bash /tmp/knotplane-install.sh --check --skip-docker-install
+sudo bash /tmp/knotplane-install.sh --skip-docker-install
+```
 `--skip-resource-check` is intended only for constrained test environments.
 
 ## Initial console access
