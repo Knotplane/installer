@@ -63,6 +63,16 @@ sudo bash /tmp/knotplane-install.sh --skip-docker-install
 ```
 `--skip-resource-check` is intended only for constrained test environments.
 
+### Select a published server version
+
+Without a version, the installer uses the stable manifest. Inside the Linux host or guest, pass an exact published server version for a fresh install:
+
+```sh
+sudo bash /tmp/knotplane-install.sh --version v0.1.1
+```
+
+A missing or mismatched release manifest is an error, not a fallback to stable. Existing installations use the separate host update/rollback commands.
+
 ## Initial console access
 
 For a new host with a public IPv4 directly attached to a local network
