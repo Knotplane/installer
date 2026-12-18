@@ -234,7 +234,7 @@ EOF
   [[ "$output" == *'local rootful Docker socket'* ]] || fail 'remote context guidance was not emitted'
   if output="$(DOCKER_HOST=tcp://external.example:2376 run_dry)"; then fail 'remote DOCKER_HOST was accepted'; fi
 
-  printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in -s) echo Darwin ;; -m) echo aarch64 ;; esac' > "$fixture_bin/uname"
+  printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in -s) echo MINGW64_NT ;; -m) echo aarch64 ;; esac' > "$fixture_bin/uname"
   if output="$(run_dry --skip-docker-install)"; then fail 'non-Linux host was accepted'; fi
   [[ "$output" == *'requires a Linux host'* ]] || fail 'missing non-Linux host guidance'
   cleanup_fixture_environment

@@ -12,7 +12,36 @@ Both launchers reserve 4 vCPUs, 8 GiB RAM, and a 40 GiB virtual disk. Leave
 additional headroom for the host, workloads, images, and backups. Use a
 dedicated guest with outbound HTTPS/DNS and GitHub Container Registry access.
 
-## Mac mini or other Mac: Multipass
+## Mac mini or other Mac: one command
+
+On Apple Silicon or Intel macOS, run the standard production installer **without
+`sudo`**. It creates an Ubuntu 24.04 guest named `knotplane-vm`, makes a
+dedicated SSH key, installs the stable release, then opens a loopback-only
+SSH tunnel to the console at `http://localhost:4310`.
+
+```bash
+curl -fsSL https://knotplane.tah5882.dev/install.sh | bash
+```
+
+On macOS 14+, if Multipass is missing, the command downloads the pinned
+[Canonical Multipass package](https://github.com/canonical/multipass/releases/tag/v1.17.2).
+It verifies its SHA-256 and notarized Canonical developer signature, then
+asks for macOS administrator approval to install the package. No Homebrew
+required. The command doesn't change the firewall or reboot. For a specific release add
+`-s -- --version v0.1.1` after `bash`. To reconnect after a reboot or
+display the one-time setup URL, run the same command with `bash -s -- --console`.
+Run the command in a terminal to see the setup link; it is suppressed in
+redirected output. The dedicated private SSH key and known host key are stored
+in `~/.knotplane-vm`; never share that directory.
+
+If installation fails, the launcher does not delete the guest or reuse an
+existing VM. Inspect `multipass info knotplane-vm`. If the newly created VM
+exists, use `multipass shell knotplane-vm` to inspect it and follow the Linux
+guest recovery instructions. If no VM was created, review and move the
+stale `~/.knotplane-vm` aside before retrying. Public deployments require the
+separate network decisions below.
+
+## Mac advanced: manual preparation with Multipass
 
 1. Install [Canonical Multipass](https://canonical.com/multipass/install).
    In a Git checkout of this repository, review [the launcher](install-macos.sh).

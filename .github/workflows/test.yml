@@ -33,3 +33,14 @@ jobs:
       - name: Parse and test the Hyper-V guest launcher against fixtures
         shell: powershell
         run: .\test\vm-hyperv.test.ps1
+
+  macos-fixtures:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Test the production entry point on macOS against fixtures
+        run: /bin/bash test/vm-macos.test.sh
