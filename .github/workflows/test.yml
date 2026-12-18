@@ -20,7 +20,7 @@ jobs:
       - name: Check shell syntax
         run: bash -n install.sh && bash -n knotplane-host && bash -n vm/install-macos.sh
       - name: Test installation and host operations with fixtures
-        run: bash test/install.test.sh && bash test/knotplane-host.test.sh && bash test/vm-macos.test.sh
+        run: bash test/install.test.sh && bash test/knotplane-host.test.sh && bash test/vm-macos.test.sh && bash test/vm-desktop.test.sh
 
   hyperv-fixtures:
     runs-on: windows-2025
@@ -43,4 +43,4 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Test the production entry point on macOS against fixtures
-        run: /bin/bash test/vm-macos.test.sh
+        run: /bin/bash test/vm-macos.test.sh && bash test/vm-desktop.test.sh

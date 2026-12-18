@@ -28,7 +28,7 @@ already running Docker Engine and Compose.
 Run Knotplane in a dedicated Ubuntu VM instead of running the Linux installer in
 Windows PowerShell or against Docker Desktop. On macOS the same `install.sh`
 run **without sudo** prepares Multipass and the guest for you. See the
-[VM host guide](vm/README.md) for Mac and Windows Server.
+[VM host guide](vm/README.md) for Mac and Windows Server, including the optional local Docker Desktop route.
 
 ## Installation model
 
