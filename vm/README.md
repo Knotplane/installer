@@ -152,3 +152,53 @@ admin uses the same tunnel and `http://localhost:4310`.
   backups and separate managed-workload backups off the hypervisor. A VM
   checkpoint alone is not a backup. Test restore; see
   [host operations](../OPERATIONS.md).
+
+## Mac shortcut: use your existing Docker Desktop engine
+
+If Docker Desktop is already running with Linux containers, Docker Engine 28+
+and at least 4 GiB of memory, run this **without sudo**:
+
+```bash
+curl -fsSL https://knotplane.tah5882.dev/install.sh | bash -s -- --existing-docker
+```
+
+This opt-in does not create a separate Knotplane VM. Docker Desktop itself
+still runs Linux containers in its own VM. The installer accepts only its
+per-user Unix socket and verified `desktop-linux` context; it refuses remote
+engines, Colima, and existing Knotplane projects. Add `--check` to verify
+prerequisites and the matching artifact without changing the engine; add
+`--version v0.1.1` to select an exact installation release.
+
+**Use only a private, trusted Docker Desktop engine.** The Agent mounts the
+engine socket and therefore has full access to other containers, images,
+volumes, and shared host files accessible through that engine. The installer
+does not disable Docker security features; if Enhanced Container Isolation or
+administrative policy prevents the socket mount, use the separate VM path
+instead. This is a localhost-only path, not an unattended/public server
+configuration. The launcher is fixture-tested; real Docker Desktop
+compatibility still needs to be verified on the target Mac.
+
+After installation, open `http://localhost:4310`. To display the one-time
+setup URL later (or after redirected output), run the same command with
+`--existing-docker --console` in a terminal. Never share the setup link.
+Docker Desktop must be running for Knotplane to be available.
+
+The Linux `knotplane-host` tool is not installed on macOS. For status and
+logs, use the exact retained configuration and the same local endpoint from a
+trusted shell:
+
+```bash
+s="$HOME/.knotplane-docker-desktop"
+env -i PATH="$PATH" HOME="$HOME" docker --host "unix://$HOME/.docker/run/docker.sock" \
+  compose --project-name knotplane --project-directory "$s" \
+  --env-file "$s/desktop.env" --env-file "$s/images.env" \
+  --file "$s/compose.yaml" ps
+```
+
+If a first start fails, this directory and any named volumes are preserved.
+Use the preceding command with `logs --tail 100` instead of `ps` to inspect
+the error. Fix the underlying problem and use the same pinned Compose files
+with `up --no-build -d` to resume a matching installation. Do not point a
+fresh install at existing state or delete volumes to retry. Linux
+`knotplane-host` update/rollback/backup parity is not provided on this path;
+for a managed production server, use the dedicated Ubuntu guest.

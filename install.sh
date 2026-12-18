@@ -667,6 +667,147 @@ main() {
   rm -f -- "$INSTALL_MARKER" "$MANIFEST_FILE"; INSTALL_MARKER_WRITTEN=0; rm -rf -- "$WORK_DIR"; trap - EXIT
 }
 
+# Use a fixed local Docker Desktop socket. Do not inherit a selected context,
+# runtime defaults or Compose interpolation inputs from the calling shell.
+macos_desktop_docker() {
+  env -i PATH="$PATH" HOME="$HOME" docker --host "$desktop_endpoint" "$@"
+}
+
+macos_desktop_compose() {
+  macos_desktop_docker compose --project-name knotplane --project-directory "$desktop_state" \
+    --env-file "$desktop_state/desktop.env" --env-file "$desktop_state/images.env" \
+    --file "$desktop_state/compose.yaml" "$@"
+}
+
+macos_desktop_main() (
+  local desktop_state="$HOME/.knotplane-docker-desktop"
+  local desktop_endpoint="unix://$HOME/.docker/run/docker.sock"
+  local context_endpoint engine engine_os engine_name engine_id existing object engine_version engine_memory download='' digest token response flag
+  local action=install
+  while (($#)); do
+    flag=$1; shift
+    case "$flag" in
+      --existing-docker|--local-only) ;;
+      --version)
+        (($#)) || fail '--version needs a value'
+        [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'use --version vX.Y.Z'
+        REQUESTED_VERSION=$1; shift ;;
+      --check|--dry-run)
+        [[ $action != console ]] || fail '--check and --console cannot be combined'
+        action=check ;;
+      --console)
+        [[ $action != check ]] || fail '--check and --console cannot be combined'
+        action=console ;;
+      --help|-h)
+        printf '%s\n' 'Usage: install.sh --existing-docker [--version vX.Y.Z | --console | --check]' \
+          'Use the verified local Docker Desktop engine, always with private loopback ingress.'
+        return ;;
+      *) fail "unsupported Docker Desktop option: $flag (this path is local-only)" ;;
+    esac
+  done
+
+  [[ $(id -u) != 0 ]] || fail 'run the macOS installer without sudo'
+  [[ $HOME == /* && $HOME != *$'\n'* && $HOME != *$'\r'* ]] || fail 'invalid home directory'
+  command -v docker >/dev/null 2>&1 || fail 'install and start Docker Desktop or run without --existing-docker for a separate VM'
+  [[ -S "$HOME/.docker/run/docker.sock" && ! -L "$HOME/.docker/run/docker.sock" && -O "$HOME/.docker/run/docker.sock" ]] ||
+    fail 'Docker Desktop user socket is not available; start Docker Desktop first'
+  context_endpoint=$(env -i PATH="$PATH" HOME="$HOME" docker context inspect desktop-linux \
+    --format '{{.Endpoints.docker.Host}}') || fail 'Docker Desktop desktop-linux context was not found'
+  [[ $context_endpoint == "$desktop_endpoint" ]] || fail 'desktop-linux context does not point to the local Docker Desktop user socket'
+  engine=$(macos_desktop_docker info --format '{{.OSType}}|{{.OperatingSystem}}|{{.ID}}|{{.ServerVersion}}|{{.MemTotal}}') ||
+    fail 'Docker Desktop Linux engine is not running'
+  IFS='|' read -r engine_os engine_name engine_id engine_version engine_memory <<<"$engine"
+  [[ $engine_os == linux && $engine_name == 'Docker Desktop' ]] ||
+    fail 'expected the local Docker Desktop Linux engine (not Colima, Windows containers, or a remote context)'
+  [[ ${engine_version%%.*} =~ ^[1-9][0-9]{0,2}$ ]] && (( ${engine_version%%.*} >= 28 )) ||
+    fail 'Docker Engine 28 or higher is required for safe localhost port publishing'
+  [[ $engine_memory =~ ^[0-9]{1,15}$ ]] && (( engine_memory >= MINIMUM_MEMORY_KIB * 1024 )) ||
+    fail 'assign at least 4 GiB of memory to Docker Desktop'
+  [[ $engine_id =~ ^[a-zA-Z0-9:_-]{8,128}$ ]] || fail 'Docker Desktop did not report a valid engine ID'
+  macos_desktop_docker compose version >/dev/null || fail 'Docker Compose plugin is unavailable'
+
+  REQUESTED_VERSION=${REQUESTED_VERSION:-}
+  MANIFEST_URL="$DEFAULT_MANIFEST_URL"
+  if [[ -n $REQUESTED_VERSION ]]; then MANIFEST_URL="$RELEASE_ORIGIN/$REQUESTED_VERSION/images.env"; fi
+  umask 077
+  trap 'rm -f -- "$MANIFEST_FILE" "$download"' EXIT
+  if [[ $action == console ]]; then
+    [[ -z $REQUESTED_VERSION ]] || fail '--version cannot be combined with --console'
+    [[ -d $desktop_state && ! -L $desktop_state && -O $desktop_state ]] ||
+      fail 'no installer-managed Docker Desktop deployment found'
+    for object in engine-id images.env compose.yaml desktop.env; do
+      [[ -O "$desktop_state/$object" && -f "$desktop_state/$object" && ! -L "$desktop_state/$object" ]] ||
+        fail 'Docker Desktop deployment state is missing or invalid'
+    done
+    [[ $engine_id == "$(cat "$desktop_state/engine-id")" ]] || fail 'the Docker Desktop engine has changed; refusing to use this project'
+    if [[ -t 1 ]]; then
+      token=$(macos_desktop_compose exec -T control sh -c 'test -s /data/setup-token && cat /data/setup-token') || token=''
+      if [[ $token =~ ^[A-Za-z0-9_-]{32}$ ]]; then
+        printf 'Open this one-time owner setup URL; do not share it:\n  http://localhost:4310/setup#token=%s\n' "$token"
+        return
+      fi
+    fi
+    say 'Private console: http://localhost:4310 (use --console in a terminal if you still need the one-time setup URL)'
+    return
+  fi
+
+  # Never adopt or overwrite an existing project, even an inactive one.
+  [[ ! -e $desktop_state && ! -L $desktop_state ]] || fail 'Docker Desktop state already exists; see the VM guide for recovery'
+  existing=$(macos_desktop_docker ps -aq --filter 'label=com.docker.compose.project=knotplane') || fail 'cannot enumerate containers'
+  [[ -z $existing ]] || fail 'an existing Knotplane Compose project was found'
+  existing=$(macos_desktop_docker volume ls -q) || fail 'cannot enumerate volumes'
+  if grep -Eq '^knotplane_' <<<"$existing"; then fail 'existing Knotplane Docker volumes were found'; fi
+  existing=$(macos_desktop_docker network ls --format '{{.Name}}') || fail 'cannot enumerate networks'
+  if grep -Eq '^knotplane_' <<<"$existing"; then fail 'an existing Knotplane Docker network was found'; fi
+  load_manifest; validate_release_values
+  download=$(mktemp)
+  curl --fail --show-error --silent --location --proto '=https' --tlsv1.2 "$(compose_url)" --output "$download"
+  digest=$(shasum -a 256 "$download" | awk '{print $1}')
+  [[ $digest == "$KNOTPLANE_COMPOSE_SHA256" ]] || fail 'Compose release checksum does not match the image manifest'
+  if [[ $action == check ]]; then
+    say "Validated local Docker Desktop and immutable release $(release_id); no changes made"
+    return
+  fi
+  mkdir -m 700 -- "$desktop_state" || fail 'cannot create fresh Docker Desktop install state'
+  install -m 0600 "$MANIFEST_FILE" "$desktop_state/images.env"
+  install -m 0600 "$download" "$desktop_state/compose.yaml"
+  printf '%s\n' "$engine_id" > "$desktop_state/engine-id"
+  cat > "$desktop_state/desktop.env" <<'DESKTOP'
+KNOTPLANE_ADMIN_BIND=127.0.0.1
+KNOTPLANE_ADMIN_PORT=4310
+KNOTPLANE_SITES_PORT=4311
+KNOTPLANE_CONSOLE_TUNNEL_PORT=4322
+KNOTPLANE_ROUTE_BIND=127.0.0.1
+KNOTPLANE_HTTP_PORT=8080
+KNOTPLANE_HTTPS_PORT=8443
+DESKTOP
+  say 'Using your local Docker Desktop engine. Knotplane Agent has full access to that engine; use a separate VM if it is shared or contains sensitive workloads.'
+  macos_desktop_docker pull "$KNOTPLANE_MEDIA_WORKER_IMAGE"
+  macos_desktop_compose pull control agent ingress
+  macos_desktop_compose up --no-build -d || fail 'Docker Desktop activation failed; state was kept. See the VM guide'
+  local deadline=$((SECONDS + 90))
+  while (( SECONDS < deadline )); do
+    response=$(macos_desktop_compose ps --services --status running) || response=''
+    if grep -Fxq control <<<"$response" && grep -Fxq agent <<<"$response" && grep -Fxq ingress <<<"$response" &&
+      macos_desktop_compose exec -T control node -e 'const r=require("node:http").get({socketPath:"/run/knotplane/agent.sock",path:"/health"}, x=>{ x.resume(); process.exitCode=x.statusCode===200?0:1 }); r.on("error",()=>{process.exitCode=1}); r.setTimeout(2000,()=>r.destroy());' >/dev/null 2>&1; then
+      response=$(curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:4310/api/v1/session) || response=''
+      if [[ $response == *'"initialized":false'* ]]; then
+        if [[ -t 1 ]]; then
+          token=$(macos_desktop_compose exec -T control sh -c 'test -s /data/setup-token && cat /data/setup-token') || token=''
+          if [[ $token =~ ^[A-Za-z0-9_-]{32}$ ]]; then
+            printf 'Open this one-time owner setup URL; do not share it:\n  http://localhost:4310/setup#token=%s\n' "$token"
+            return
+          fi
+        fi
+        say 'Private console: http://localhost:4310. Use --existing-docker --console in a terminal to display the setup URL.'
+        return
+      fi
+    fi
+    sleep 2
+  done
+  fail 'Docker Desktop services or local setup did not become ready; state was kept. See the VM guide'
+)
+
 # Pin the exact signed and notarized Canonical macOS package. Update the URL
 # and digest together after reviewing the upstream release.
 macos_install_multipass() (
@@ -700,7 +841,7 @@ macos_main() (
   while (($#)); do
     case "$1" in
       --help|-h)
-        printf '%s\n' 'Usage (macOS): install.sh [--version vX.Y.Z] [--local-only]' '       install.sh --console' 'Installs a private Ubuntu VM using Multipass. See https://github.com/Knotplane/installer/tree/main/vm'
+        printf '%s\n' 'Usage (macOS): install.sh [--version vX.Y.Z] [--local-only]' '       install.sh --console' '       install.sh --existing-docker [--version vX.Y.Z | --console | --check]' 'Installs a private Ubuntu VM using Multipass. See https://github.com/Knotplane/installer/tree/main/vm'
         return 0 ;;
       --version)
         (($# >= 2)) || fail '--version needs a value'
@@ -802,7 +943,10 @@ macos_main() (
 
 if [[ ${KNOTPLANE_INSTALLER_LIBRARY:-} != 1 ]]; then
   case "$(uname -s)" in
-    Darwin) macos_main "$@" ;;
+    Darwin)
+      desktop_requested=0
+      for option in "$@"; do [[ $option != --existing-docker ]] || desktop_requested=1; done
+      if ((desktop_requested)); then macos_desktop_main "$@"; else macos_main "$@"; fi ;;
     *) main "$@" ;;
   esac
 fi

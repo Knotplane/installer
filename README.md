@@ -14,8 +14,7 @@ repository is developed.
 
 The existing-Docker path does not install packages or start/reconfigure Docker.
 It is not a guarantee that every distribution has been tested in a real
-deployment. The table lists installer targets, not a claim of real-VM validation for every version and architecture. Docker Desktop on macOS/Windows and remote or rootless daemons
-are not supported by this host installer.
+deployment. The table lists installer targets, not a claim of real-VM validation for every version and architecture. The Linux host path cannot use Docker Desktop, remote daemons, or rootless daemons. The macOS-only Docker Desktop path is separate and explicitly opt-in.
 
 On RPM targets, the installer validates Docker's published signing-key
 fingerprint and enables package signature checks. It does not remove conflicting
@@ -28,7 +27,7 @@ already running Docker Engine and Compose.
 Run Knotplane in a dedicated Ubuntu VM instead of running the Linux installer in
 Windows PowerShell or against Docker Desktop. On macOS the same `install.sh`
 run **without sudo** prepares Multipass and the guest for you. See the
-[VM host guide](vm/README.md) for Mac and Windows Server.
+[VM host guide](vm/README.md) for Mac and Windows Server, including the optional local Docker Desktop route.
 
 ## Installation model
 
