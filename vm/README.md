@@ -2,8 +2,9 @@
 
 Use the physical Mac or Windows Server as the hypervisor and a dedicated Ubuntu
 24.04 LTS VM as the production Knotplane server. The backend is **Linux**, not
-a native macOS or Windows service. Do not point this installer at Docker
-Desktop, shared development VMs, or a remote Docker daemon. This setup targets
+a native macOS or Windows service. The VM setup does not use Docker
+Desktop, shared development VMs, or a remote Docker daemon. The separate
+[local Docker Desktop route](#mac-shortcut-use-your-existing-docker-desktop-engine) is for development. This setup targets
 Apple Silicon/Intel Macs and x64 Windows Server with a supported hypervisor.
 The launcher flow is CI-tested with fixtures; actual Mac/Hyper-V deployment,
 reboot recovery and public access still require validation on your hardware.
@@ -12,24 +13,25 @@ Both launchers reserve 4 vCPUs, 8 GiB RAM, and a 40 GiB virtual disk. Leave
 additional headroom for the host, workloads, images, and backups. Use a
 dedicated guest with outbound HTTPS/DNS and GitHub Container Registry access.
 
-## Mac mini or other Mac: one command
+## macOS: dedicated VM in one command
 
-On Apple Silicon or Intel macOS, run the standard production installer **without
-`sudo`**. It creates an Ubuntu 24.04 guest named `knotplane-vm`, makes a
+On Apple Silicon or Intel macOS, run the standard installer with `--vm`
+**without `sudo`** to choose a dedicated VM regardless of Docker Desktop. It creates an Ubuntu 24.04 guest named `knotplane-vm`, makes a
 dedicated SSH key, installs the stable release, then opens a loopback-only
 SSH tunnel to the console at `http://localhost:4310`.
 
 ```bash
-curl -fsSL https://knotplane.tah5882.dev/install.sh | bash
+curl -fsSL https://knotplane.tah5882.dev/install.sh | bash -s -- --vm
 ```
 
 On macOS 14+, if Multipass is missing, the command downloads the pinned
 [Canonical Multipass package](https://github.com/canonical/multipass/releases/tag/v1.17.2).
 It verifies its SHA-256 and notarized Canonical developer signature, then
 asks for macOS administrator approval to install the package. No Homebrew
-required. The command doesn't change the firewall or reboot. For a specific release add
-`-s -- --version v0.1.1` after `bash`. To reconnect after a reboot or
-display the one-time setup URL, run the same command with `bash -s -- --console`.
+required. The command doesn't change the firewall or reboot. Add
+`--version v0.1.1` to pin the server release. To reconnect after a reboot or
+display the one-time setup URL, run with `--vm --console` (or `--console` if only
+one backend has saved installer state).
 Run the command in a terminal to see the setup link; it is suppressed in
 redirected output. The dedicated private SSH key and known host key are stored
 in `~/.knotplane-vm`; never share that directory.
@@ -155,17 +157,27 @@ admin uses the same tunnel and `http://localhost:4310`.
 
 ## Mac shortcut: use your existing Docker Desktop engine
 
-If Docker Desktop is already running with Linux containers, Docker Engine 28+
-and at least 4 GiB of memory, run this **without sudo**:
+In a terminal, `curl -fsSL https://knotplane.tah5882.dev/install.sh | bash`
+(without sudo) prefers an already running and verified local Docker Desktop.
+The command explains the Agent's full engine access and waits for you to type
+`yes` before writing installation state or changing Docker. If no Docker
+Desktop endpoint is found it announces the separate Multipass VM path. A
+stopped/stale Desktop setup, wrong context, or existing Knotplane project
+stops with remediation instead of silently switching.
+
+Docker Desktop must be running with Linux containers, Docker Engine 28+ and at
+least 4 GiB of memory. To select it explicitly (also required for unattended
+installation into Docker Desktop), run this **without sudo**:
 
 ```bash
 curl -fsSL https://knotplane.tah5882.dev/install.sh | bash -s -- --existing-docker
 ```
 
-This opt-in does not create a separate Knotplane VM. Docker Desktop itself
+This route does not create a separate Knotplane VM. Docker Desktop itself
 still runs Linux containers in its own VM. The installer accepts only its
 per-user Unix socket and verified `desktop-linux` context; it refuses remote
-engines, Colima, and existing Knotplane projects. Add `--check` to verify
+engines, Colima, and existing Knotplane projects. Without a terminal, choose
+`--existing-docker` or `--vm` explicitly. Add `--check` to verify
 prerequisites and the matching artifact without changing the engine; add
 `--version v0.1.1` to select an exact installation release.
 

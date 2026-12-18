@@ -24,15 +24,20 @@ already running Docker Engine and Compose.
 
 ## Mac and Windows Server physical hosts
 
-Run Knotplane in a dedicated Ubuntu VM instead of running the Linux installer in
-Windows PowerShell or against Docker Desktop. On macOS the same `install.sh`
-run **without sudo** prepares Multipass and the guest for you. See the
-[VM host guide](vm/README.md) for Mac and Windows Server, including the optional local Docker Desktop route.
+On macOS, run the same `install.sh` **without sudo** in a terminal. If a
+verified local Docker Desktop is running, the installer prefers it and asks
+before granting the Agent engine access. Otherwise, no local Docker Desktop
+endpoint means the private Multipass VM path. Use `--vm` to choose that VM
+explicitly, or `--existing-docker` to opt into only Docker Desktop. Scripts
+without a terminal must pick a backend. The macOS host routes are local-only.
+
+Windows Server still uses a dedicated Ubuntu VM in Hyper-V; public servers
+require the explicit guest networking setup in the [VM host guide](vm/README.md).
 
 ## Installation model
 
-The production URL is `https://knotplane.tah5882.dev/install.sh`. Download the
-script first, inspect it if desired, then run it with `sudo`. Do not pipe a
+The production URL is `https://knotplane.tah5882.dev/install.sh`. On Linux, download
+the script first, inspect it if desired, then run it with `sudo`. Do not pipe a
 network response into a privileged shell when you need to inspect its exact
 contents first.
 
