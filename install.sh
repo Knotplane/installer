@@ -667,11 +667,35 @@ main() {
   rm -f -- "$INSTALL_MARKER" "$MANIFEST_FILE"; INSTALL_MARKER_WRITTEN=0; rm -rf -- "$WORK_DIR"; trap - EXIT
 }
 
+# Pin the exact signed and notarized Canonical macOS package. Update the URL
+# and digest together after reviewing the upstream release.
+macos_install_multipass() (
+  local dir version
+  local url='https://github.com/canonical/multipass/releases/download/v1.17.2/multipass-1.17.2%2Bmac-Darwin.pkg'
+  local digest='87bea28b67857eda23d61a5c5133dfd08da6bd082002d44585aa02bbb46dff0a'
+  (: </dev/tty) 2>/dev/null || fail 'installing Multipass requires a terminal for administrator approval'
+  version=$(/usr/bin/sw_vers -productVersion)
+  [[ ${version%%.*} =~ ^[0-9]+$ ]] && (( ${version%%.*} >= 14 )) ||
+    fail 'automatic Multipass installation requires macOS 14 or newer'
+  dir=$(mktemp -d)
+  trap 'rm -rf -- "$dir"' EXIT
+  say 'Downloading Canonical Multipass v1.17.2; macOS will ask for administrator approval before installing.'
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 "$url" --output "$dir/multipass.pkg"
+  printf '%s  %s\n' "$digest" "$dir/multipass.pkg" | /usr/bin/shasum -a 256 --check --status ||
+    fail 'Multipass package checksum did not match; nothing was installed'
+  LC_ALL=C /usr/sbin/spctl --assess --type install --verbose=4 "$dir/multipass.pkg" >"$dir/assessment" 2>&1 ||
+    fail 'macOS did not accept the Multipass package signature'
+  grep -Fxq 'source=Notarized Developer ID' "$dir/assessment" &&
+    grep -Fxq 'origin=Developer ID Installer: Canonical Group Limited (X4QN7LTP59)' "$dir/assessment" ||
+    fail 'Multipass package did not match the notarized Canonical developer identity'
+  /usr/bin/sudo /usr/sbin/installer -pkg "$dir/multipass.pkg" -target / </dev/tty
+)
+
 # The production script is standalone (including when read from stdin).
 # Keep macOS-only setup in a subshell so its state/traps don't alter Linux.
 macos_main() (
   local vm=knotplane-vm state="$HOME/.knotplane-vm" action=install version='' ip key_type key_data
-  local brew_bin='' config guest_url='https://knotplane.tah5882.dev/install.sh'
+  local config guest_url='https://knotplane.tah5882.dev/install.sh'
   local -a ssh_opts guest_args
   while (($#)); do
     case "$1" in
@@ -698,7 +722,7 @@ macos_main() (
     if command -v multipass >/dev/null 2>&1; then
       say 'Would use existing Multipass to create a private Ubuntu 24.04 VM (4 CPUs, 8 GiB RAM, 40 GiB disk).'
     else
-      say 'Would require Multipass (existing install or installation by Homebrew).'
+      say 'Would install the notarized Canonical Multipass package; requires macOS 14+ and administrator approval.'
     fi
     say 'Nothing was installed; guest image and release were not checked.'
     return 0
@@ -711,18 +735,8 @@ macos_main() (
   fi
   if ! command -v multipass >/dev/null 2>&1; then
     [[ $action == install ]] || fail 'Multipass is not available'
-    if command -v brew >/dev/null 2>&1; then
-      brew_bin=$(command -v brew)
-    elif [[ -x /opt/homebrew/bin/brew ]]; then
-      brew_bin=/opt/homebrew/bin/brew
-    elif [[ -x /usr/local/bin/brew ]]; then
-      brew_bin=/usr/local/bin/brew
-    else
-      fail 'install Canonical Multipass or Homebrew first: https://canonical.com/multipass/install'
-    fi
-    say 'Installing Canonical Multipass through Homebrew; macOS may ask for administrator approval.'
-    "$brew_bin" install --cask multipass || fail 'Multipass installation failed'
-    export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+    macos_install_multipass
+    export PATH="/usr/local/bin:$PATH"
     command -v multipass >/dev/null 2>&1 || fail 'Multipass installed but is not on PATH'
   fi
 

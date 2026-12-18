@@ -23,11 +23,11 @@ SSH tunnel to the console at `http://localhost:4310`.
 curl -fsSL https://knotplane.tah5882.dev/install.sh | bash
 ```
 
-This requires supported macOS and either [Multipass](https://canonical.com/multipass/install)
-or Homebrew. If only Homebrew is present the command installs Canonical's
-Multipass package through its [cask](https://formulae.brew.sh/cask/multipass),
-which may prompt for administrator approval. It does not install Homebrew,
-make firewall changes, or reboot. For a specific release add
+On macOS 14+, if Multipass is missing, the command downloads the pinned
+[Canonical Multipass package](https://github.com/canonical/multipass/releases/tag/v1.17.2).
+It verifies its SHA-256 and notarized Canonical developer signature, then
+asks for macOS administrator approval to install the package. No Homebrew
+required. The command doesn't change the firewall or reboot. For a specific release add
 `-s -- --version v0.1.1` after `bash`. To reconnect after a reboot or
 display the one-time setup URL, run the same command with `bash -s -- --console`.
 Run the command in a terminal to see the setup link; it is suppressed in
