@@ -43,4 +43,4 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Test the production entry point on macOS against fixtures
-        run: /bin/bash test/vm-macos.test.sh && bash test/vm-desktop.test.sh
+        run: /bin/bash test/vm-macos.test.sh && /bin/bash test/vm-desktop.test.sh
