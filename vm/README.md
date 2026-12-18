@@ -12,7 +12,36 @@ Both launchers reserve 4 vCPUs, 8 GiB RAM, and a 40 GiB virtual disk. Leave
 additional headroom for the host, workloads, images, and backups. Use a
 dedicated guest with outbound HTTPS/DNS and GitHub Container Registry access.
 
-## Mac mini or other Mac: Multipass
+## Mac mini or other Mac: one command
+
+On Apple Silicon or Intel macOS, run the standard production installer **without
+`sudo`**. It creates an Ubuntu 24.04 guest named `knotplane-vm`, makes a
+dedicated SSH key, installs the stable release, then opens a loopback-only
+SSH tunnel to the console at `http://localhost:4310`.
+
+```bash
+curl -fsSL https://knotplane.tah5882.dev/install.sh | bash
+```
+
+This requires supported macOS and either [Multipass](https://canonical.com/multipass/install)
+or Homebrew. If only Homebrew is present the command installs Canonical's
+Multipass package through its [cask](https://formulae.brew.sh/cask/multipass),
+which may prompt for administrator approval. It does not install Homebrew,
+make firewall changes, or reboot. For a specific release add
+`-s -- --version v0.1.1` after `bash`. To reconnect after a reboot or
+display the one-time setup URL, run the same command with `bash -s -- --console`.
+Run the command in a terminal to see the setup link; it is suppressed in
+redirected output. The dedicated private SSH key and known host key are stored
+in `~/.knotplane-vm`; never share that directory.
+
+If installation fails, the launcher does not delete the guest or reuse an
+existing VM. Inspect `multipass info knotplane-vm`. If the newly created VM
+exists, use `multipass shell knotplane-vm` to inspect it and follow the Linux
+guest recovery instructions. If no VM was created, review and move the
+stale `~/.knotplane-vm` aside before retrying. Public deployments require the
+separate network decisions below.
+
+## Mac advanced: manual preparation with Multipass
 
 1. Install [Canonical Multipass](https://canonical.com/multipass/install).
    In a Git checkout of this repository, review [the launcher](install-macos.sh).

@@ -667,6 +667,128 @@ main() {
   rm -f -- "$INSTALL_MARKER" "$MANIFEST_FILE"; INSTALL_MARKER_WRITTEN=0; rm -rf -- "$WORK_DIR"; trap - EXIT
 }
 
+# The production script is standalone (including when read from stdin).
+# Keep macOS-only setup in a subshell so its state/traps don't alter Linux.
+macos_main() (
+  local vm=knotplane-vm state="$HOME/.knotplane-vm" action=install version='' ip key_type key_data
+  local brew_bin='' config guest_url='https://knotplane.tah5882.dev/install.sh'
+  local -a ssh_opts guest_args
+  while (($#)); do
+    case "$1" in
+      --help|-h)
+        printf '%s\n' 'Usage (macOS): install.sh [--version vX.Y.Z] [--local-only]' '       install.sh --console' 'Installs a private Ubuntu VM using Multipass. See https://github.com/Knotplane/installer/tree/main/vm'
+        return 0 ;;
+      --version)
+        (($# >= 2)) || fail '--version needs a value'
+        [[ $2 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'use --version vX.Y.Z'
+        version=$2; shift 2 ;;
+      --local-only) shift ;;
+      --console)
+        [[ $action != check ]] || fail '--console cannot be combined with --check'
+        action=console; shift ;;
+      --check|--dry-run)
+        [[ $action != console ]] || fail '--console cannot be combined with --check'
+        action=check; shift ;;
+      --public-ip) fail 'macOS uses private ingress by default. For explicit public-IP deployments, see https://github.com/Knotplane/installer/tree/main/vm' ;;
+      *) fail "unsupported macOS option: $1" ;;
+    esac
+  done
+  if [[ $action == check ]]; then
+    [[ $(id -u) != 0 ]] || fail 'check as your normal macOS user, without sudo'
+    if command -v multipass >/dev/null 2>&1; then
+      say 'Would use existing Multipass to create a private Ubuntu 24.04 VM (4 CPUs, 8 GiB RAM, 40 GiB disk).'
+    else
+      say 'Would require Multipass (existing install or installation by Homebrew).'
+    fi
+    say 'Nothing was installed; guest image and release were not checked.'
+    return 0
+  fi
+  [[ $(id -u) != 0 ]] || fail 'run the macOS installer without sudo: curl -fsSL https://knotplane.tah5882.dev/install.sh | bash'
+  [[ $(uname -m) == arm64 || $(uname -m) == x86_64 ]] || fail 'macOS requires Apple Silicon or Intel x86-64'
+
+  if [[ $action == install && ( -e $state || -L $state ) ]]; then
+    fail 'macOS installer state already exists; use --console if installation succeeded or see the VM guide'
+  fi
+  if ! command -v multipass >/dev/null 2>&1; then
+    [[ $action == install ]] || fail 'Multipass is not available'
+    if command -v brew >/dev/null 2>&1; then
+      brew_bin=$(command -v brew)
+    elif [[ -x /opt/homebrew/bin/brew ]]; then
+      brew_bin=/opt/homebrew/bin/brew
+    elif [[ -x /usr/local/bin/brew ]]; then
+      brew_bin=/usr/local/bin/brew
+    else
+      fail 'install Canonical Multipass or Homebrew first: https://canonical.com/multipass/install'
+    fi
+    say 'Installing Canonical Multipass through Homebrew; macOS may ask for administrator approval.'
+    "$brew_bin" install --cask multipass || fail 'Multipass installation failed'
+    export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+    command -v multipass >/dev/null 2>&1 || fail 'Multipass installed but is not on PATH'
+  fi
+
+  if [[ $action == install ]]; then
+    umask 077
+    mkdir -m 700 -- "$state" || fail 'macOS installer state already exists; use --console if installation succeeded or see the VM guide'
+    ssh-keygen -q -t ed25519 -N '' -C knotplane-multipass -f "$state/console-key"
+    config="$state/cloud-init.yaml"
+    trap 'rm -f -- "$config"' EXIT
+    {
+      printf '#cloud-config\nssh_pwauth: false\nssh_authorized_keys:\n'
+      awk 'NR==1 { printf "  - %s %s\n", $1, $2 }' "$state/console-key.pub"
+    } > "$config"
+    if ! multipass launch 24.04 --name "$vm" --cpus 4 --memory 8G --disk 40G --cloud-init "$config"; then
+      fail 'the fresh VM could not be launched; no existing VM was used. See the VM guide before trying again'
+    fi
+    if ! IFS=' ' read -r key_type key_data _ < <(multipass exec -n "$vm" -- cat /etc/ssh/ssh_host_ed25519_key.pub); then
+      fail 'could not read the SSH host key from the new guest'
+    fi
+    [[ $key_type == ssh-ed25519 && $key_data =~ ^[A-Za-z0-9+/]+=*$ ]] || fail 'invalid guest SSH host key'
+    printf 'knotplane-multipass %s %s\n' "$key_type" "$key_data" > "$state/known_hosts"
+    guest_args=(--local-only)
+    [[ -z $version ]] || guest_args+=(--version "$version")
+    if ! multipass exec -n "$vm" -- bash -c '
+      set -euo pipefail
+      installer=$(mktemp)
+      trap '\''rm -f -- "$installer"'\'' EXIT
+      curl --fail --silent --show-error --location --proto "=https" --tlsv1.2 "$1" --output "$installer"
+      shift
+      sudo bash "$installer" "$@" | cat
+    ' bash "$guest_url" "${guest_args[@]}"; then
+      fail 'guest installation failed; the VM and its data were preserved. See the VM guide'
+    fi
+    touch "$state/installed"
+  else
+    [[ -z $version ]] || fail '--version only selects the first install'
+    [[ -d $state && ! -L $state && -O $state && -f "$state/installed" && ! -L "$state/installed" ]] ||
+      fail 'no managed Knotplane installation found; see the VM guide'
+    multipass start "$vm" || fail 'cannot start the managed VM'
+  fi
+
+  cd -- "$state"
+  [[ -f console-key && ! -L console-key && -f known_hosts && ! -L known_hosts ]] || fail 'missing or invalid console key files'
+  ip=$(multipass exec -n "$vm" -- ip -4 route get 1.1.1.1 | awk '{ for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit} }')
+  [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail 'cannot determine guest IPv4 address'
+  ssh_opts=(-F /dev/null -i ./console-key -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes
+    -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+    -o 'UserKnownHostsFile=./known_hosts' -o HostKeyAlias=knotplane-multipass -S ./console.sock)
+  if ! ssh "${ssh_opts[@]}" -O check "ubuntu@$ip" >/dev/null 2>&1; then
+    ssh "${ssh_opts[@]}" -fMN -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+      -L 127.0.0.1:4310:127.0.0.1:4310 "ubuntu@$ip" ||
+      fail 'could not open the private console tunnel; check port 4310 and re-run with --console'
+  fi
+  say 'Private console: http://localhost:4310'
+  # No secret on redirected stdout. Use the guest management tool on a TTY.
+  if [[ -t 1 ]] && (: </dev/tty) 2>/dev/null; then
+    ssh "${ssh_opts[@]}" -tt "ubuntu@$ip" sudo knotplane-host setup-url </dev/tty ||
+      say 'If the owner is already registered, sign in at http://localhost:4310'
+  else
+    say 'For first-time setup, run install.sh --console interactively to display the one-time setup URL.'
+  fi
+)
+
 if [[ ${KNOTPLANE_INSTALLER_LIBRARY:-} != 1 ]]; then
-  main "$@"
+  case "$(uname -s)" in
+    Darwin) macos_main "$@" ;;
+    *) main "$@" ;;
+  esac
 fi
