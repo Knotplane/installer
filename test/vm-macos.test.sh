@@ -16,6 +16,12 @@ cat > "$temp/bin/id" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "${FIXTURE_UID:-1000}"
 MOCK
+cat > "$temp/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+[[ "$1" == context && "$2" == inspect && "$3" == desktop-linux ]] || exit 90
+# The guest tests start without a Docker Desktop context.
+exit 1
+MOCK
 cat > "$temp/bin/multipass" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -90,12 +96,16 @@ MOCK
 chmod +x "$temp/bin/ssh"
 rm -f "$temp/install" "$temp/launch"
 FIXTURE_UNAME=Darwin bash "$repo/install.sh" --check > "$temp/mac-check"
+grep -q 'separate Multipass VM path' "$temp/mac-check"
 [[ ! -e "$temp/launch" && ! -e "$HOME/.knotplane-vm" ]]
 if FIXTURE_UID=0 bash "$repo/install.sh" > "$temp/mac-root" 2>&1; then exit 1; fi
 grep -q 'without sudo' "$temp/mac-root"
 if bash "$repo/install.sh" --public-ip 8.8.8.8; then exit 1; fi
 [[ ! -e "$temp/launch" && ! -e "$HOME/.knotplane-vm" ]]
-cat "$repo/install.sh" | bash -s -- --version v0.1.1 > "$temp/mac-output"
+if cat "$repo/install.sh" | bash -s -- --version v0.1.1 > "$temp/mac-nontty" 2>&1; then exit 1; fi
+grep -q 'non-interactive macOS install' "$temp/mac-nontty"
+[[ ! -e "$temp/launch" && ! -e "$HOME/.knotplane-vm" ]]
+cat "$repo/install.sh" | bash -s -- --vm --version v0.1.1 > "$temp/mac-output"
 grep -qx knotplane-vm "$temp/launch"
 grep -qx ssh_pwauth:\ false "$temp/cloud-init"
 printf '%s\n' --local-only --version v0.1.1 | diff - "$temp/install"

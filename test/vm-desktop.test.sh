@@ -123,6 +123,99 @@ grep -q 'Compose release checksum does not match' "$HOME/error"
 printf '%s\n' 'name: knotplane' 'services: {}' > "$HOME/compose"
 launcher --check | grep -q 'no changes made'
 [[ ! -e "$HOME/mutations" && ! -e "$HOME/.knotplane-docker-desktop" ]]
+auto_launcher() { cat "$repo/install.sh" | bash -s -- --version v0.1.1 "$@"; }
+assert_no_mutation() { [[ ! -e "$HOME/mutations" && ! -e "$HOME/.knotplane-docker-desktop" && ! -e "$HOME/.knotplane-vm" ]]; }
+if auto_launcher > "$HOME/auto-nontty" 2>&1; then exit 1; fi
+grep -q 'non-interactive macOS install' "$HOME/auto-nontty"
+assert_no_mutation
+auto_launcher --check | grep -q 'Validated local Docker Desktop'
+assert_no_mutation
+if auto_launcher --existing-docker --vm > "$HOME/conflict" 2>&1; then exit 1; fi
+grep -q 'cannot be combined' "$HOME/conflict"
+assert_no_mutation
+
+# Exercise the real stdin entry point with a controlling terminal, including
+# checking that no state is committed before the affirmative response.
+cat > "$temp/interactive.py" <<'PYTHON'
+import errno
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import sys
+import time
+
+answer, script, mode = sys.argv[1:]
+home = Path.home()
+pid, master = pty.fork()
+if pid == 0:
+    with open(script, "rb") as source:
+        process = subprocess.run(["bash", "-s", "--", "--version", "v0.1.1"], stdin=source)
+    os._exit(process.returncode)
+
+response = bytearray()
+prompt = b"Type yes to use Docker Desktop"
+deadline = time.monotonic() + 12
+sent = False
+try:
+    while time.monotonic() < deadline:
+        if not select.select([master], [], [], 0.2)[0]:
+            continue
+        try:
+            block = os.read(master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        if not block:
+            break
+        response.extend(block)
+        if not sent and prompt in response:
+            assert not (home / "mutations").exists()
+            assert not (home / ".knotplane-docker-desktop").exists()
+            if mode == "switch":
+                (home / "info").write_text("linux|Docker Desktop|other-engine|29.0.1|8589934592\n")
+            os.write(master, answer.encode() + b"\n")
+            sent = True
+    else:
+        raise TimeoutError("installer wait expired")
+finally:
+    os.close(master)
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(response)
+if mode in {"accept", "decline", "switch"}:
+    assert sent, "expected confirmation prompt"
+else:
+    assert not sent, "unexpected confirmation prompt"
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+PYTHON
+
+printf '%s\n' 'tcp://remote:2375' > "$HOME/context"
+if python3 "$temp/interactive.py" yes "$repo/install.sh" reject > "$HOME/auto-unsafe"; then exit 1; fi
+grep -q 'does not point to the local Docker Desktop' "$HOME/auto-unsafe"
+assert_no_mutation
+printf 'unix://%s\n' "$HOME/.docker/run/docker.sock" > "$HOME/context"
+printf '%s\n' 'existing project' > "$HOME/containers"
+if python3 "$temp/interactive.py" yes "$repo/install.sh" reject > "$HOME/auto-collision"; then exit 1; fi
+grep -q 'existing Knotplane Compose project' "$HOME/auto-collision"
+rm "$HOME/containers"
+assert_no_mutation
+if python3 "$temp/interactive.py" no "$repo/install.sh" decline > "$HOME/auto-declined"; then exit 1; fi
+grep -q 'Agent will have full access' "$HOME/auto-declined"
+grep -q 'no changes made' "$HOME/auto-declined"
+assert_no_mutation
+if python3 "$temp/interactive.py" yes "$repo/install.sh" switch > "$HOME/auto-changed"; then exit 1; fi
+grep -q 'engine changed during preflight' "$HOME/auto-changed"
+assert_no_mutation
+printf '%s\n' 'linux|Docker Desktop|fixture-id|29.0.1|8589934592' > "$HOME/info"
+python3 "$temp/interactive.py" yes "$repo/install.sh" accept > "$HOME/auto-accepted"
+grep -q 'Agent will have full access' "$HOME/auto-accepted"
+grep -q 'Private console: http://localhost:4310' "$HOME/auto-accepted"
+[[ -f "$HOME/.knotplane-docker-desktop/engine-id" && ! -e "$HOME/.knotplane-vm" ]]
+rm -r "$HOME/.knotplane-docker-desktop"
+rm "$HOME/mutations"
+
 launcher > "$HOME/installed"
 grep -q 'Private console: http://localhost:4310' "$HOME/installed"
 grep -qx KNOTPLANE_ADMIN_BIND=127.0.0.1 "$HOME/.knotplane-docker-desktop/desktop.env"
@@ -132,6 +225,11 @@ grep -Fxq "ghcr.io/knotplane/media-worker@sha256:$digest" "$HOME/mutations"
 if grep -q '#token=' "$HOME/installed"; then exit 1; fi
 rm "$HOME/mutations"
 cat "$repo/install.sh" | bash -s -- --existing-docker --console
+cat "$repo/install.sh" | bash -s -- --console | grep -q 'Private console: http://localhost:4310'
+mkdir "$HOME/.knotplane-vm"
+if cat "$repo/install.sh" | bash -s -- --console > "$HOME/both-consoles" 2>&1; then exit 1; fi
+grep -q 'multiple macOS installations' "$HOME/both-consoles"
+rmdir "$HOME/.knotplane-vm"
 [[ ! -e "$HOME/mutations" ]]
 printf '%s\n' 'linux|Docker Desktop|wrong-engine|29.0.1|8589934592' > "$HOME/info"
 if cat "$repo/install.sh" | bash -s -- --existing-docker --console; then exit 1; fi
