@@ -202,3 +202,34 @@ with `up --no-build -d` to resume a matching installation. Do not point a
 fresh install at existing state or delete volumes to retry. Linux
 `knotplane-host` update/rollback/backup parity is not provided on this path;
 for a managed production server, use the dedicated Ubuntu guest.
+## Windows Server unattended Hyper-V preview (not yet validated)
+
+The opt-in PowerShell script `vm/install-hyperv.ps1` prepares a **new** Ubuntu
+24.04 virtual disk, boots it with a NoCloud seed, and lets cloud-init bootstrap
+Knotplane without a manual Ubuntu installation. It is a development preview,
+not a tested production provisioning path. The existing manual Hyper-V
+instructions remain the fallback.
+
+The host needs Hyper-V already enabled, a private/managed guest switch with
+outbound network access, trusted local `qemu-img.exe` and Microsoft's
+[`oscdimg.exe`](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/oscdimg-command-line-options),
+and an Ed25519 SSH public key. Pass explicit absolute paths to those binaries.
+Run in elevated PowerShell. Use `-WhatIf` for a read-only preflight.
+
+```powershell
+.\vm\install-hyperv.ps1 -SwitchName 'Server Network' -SshPublicKeyPath "$HOME\.ssh\id_ed25519.pub" -QemuImgPath 'C:\Tools\QEMU\qemu-img.exe' -OscdimgPath 'C:\Tools\ADK\oscdimg.exe'
+```
+
+It pins a Canonical **generic** cloud image (not an Azure-only VHD), checks its
+SHA-256, converts it to VHDX, attaches the seed, configures automatic guest
+startup, and starts the guest. Use Hyper-V's admin-protected default storage
+location. No existing VM or switch is reused or reconfigured; no role install,
+firewall changes or Windows reboot is triggered. In particular it does not
+expose any Knotplane port on the Windows host. The guest CLI installs the
+verified Knotplane release in `--local-only` mode, like the manual path.
+
+The launcher returns when Hyper-V starts the guest, not when cloud-init
+finishes. Use the Hyper-V console to verify its SSH host key fingerprint and
+connect over your private management network with the key you supplied.
+Run `cloud-init status --wait` and `sudo knotplane-host doctor` in the guest,
+then follow [Private admin](#private-admin). Do not bypass host key checks.

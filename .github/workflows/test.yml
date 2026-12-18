@@ -32,7 +32,9 @@ jobs:
           persist-credentials: false
       - name: Parse and test the Hyper-V guest launcher against fixtures
         shell: powershell
-        run: .\test\vm-hyperv.test.ps1
+        run: |
+          .\test\vm-hyperv.test.ps1
+          .\test\vm-hyperv-unattended.test.ps1
 
   macos-fixtures:
     runs-on: macos-15
