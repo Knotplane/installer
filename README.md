@@ -134,6 +134,30 @@ only the same fixed release to resume; it does not follow symlinks or trust
 writable state. `knotplane-host update` and `knotplane-host rollback` handle
 later releases while preserving named Docker volumes and `/etc/knotplane/host.env`.
 
+## Management-plane updates
+
+After the host has been upgraded to a supporting release, an owner can request
+an update from the Knotplane management plane. On Linux, a root systemd path
+unit consumes a fixed request file and runs only the verified latest-release
+path of `knotplane-host update`. The request cannot provide a command, URL,
+version, or image reference. A root-generated status file reports the active
+version, verified latest version, availability, and generic failure results.
+
+Existing Linux installations bootstrap this once with the current installer:
+
+```bash
+sudo bash /tmp/knotplane-install.sh --upgrade
+```
+
+The bootstrap replaces the checksum-verified host command, activates the
+current verified release, and enables management-plane updates. A failed
+activation restores the previously active release.
+
+On macOS Docker Desktop, run the current installer once with
+`--existing-docker --upgrade`. It installs a per-user LaunchAgent that handles
+the same fixed request and verified-release update flow. The Docker Desktop
+path remains local-only.
+
 The management container remains bound to `127.0.0.1:4310`; public management
 access is handled by the HTTPS ingress and its dedicated route. From a
 workstation, `ssh -L 4310:127.0.0.1:4310 USER@SERVER` remains a local recovery

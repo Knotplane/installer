@@ -63,6 +63,18 @@ exec /bin/mv "$@"
 EOF
 chmod +x "$mock_bin/docker" "$mock_bin/curl" "$mock_bin/mv"
 
+cat > "$mock_bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${KNOTPLANE_TEST_LOG:?}"
+EOF
+chmod +x "$mock_bin/systemctl"
+
+cat > "$mock_bin/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$mock_bin/flock"
+
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 export PATH="$mock_bin:$PATH"
 export KNOTPLANE_HOST_ENV="$host_env"
@@ -116,6 +128,85 @@ tar -czf "$valid_archive" -C "$test_root" "$(basename "$archive_root")"
 KNOTPLANE_HOST_LIBRARY=1 source "$script_dir/knotplane-host"
 load_config
 validate_release_archive "$valid_archive"
+
+update_directory="$install_dir/update-control"
+mkdir -p "$update_directory" "$test_root/systemd" "$test_root/systemd-runtime"
+printf 'KNOTPLANE_UPDATE_DIRECTORY=%s\n' "$update_directory" >> "$host_env"
+load_config
+KNOTPLANE_SYSTEMD_UNIT_DIRECTORY="$test_root/systemd"
+KNOTPLANE_SYSTEMD_RUNTIME_DIRECTORY="$test_root/systemd-runtime"
+install_ui_update_units
+grep -Fq 'update-from-ui' "$test_root/systemd/knotplane-update.service"
+grep -Fq "PathChanged=$KNOTPLANE_UPDATE_DIRECTORY/request" "$test_root/systemd/knotplane-update.path"
+grep -Fq 'enable --now knotplane-update.path' "$KNOTPLANE_TEST_LOG"
+
+cat > "$update_directory/request" <<'EOF'
+version=1
+operation=update
+request_id=11111111-1111-4111-8111-111111111111
+requested_at=2026-12-27T00:00:00.000Z
+requested_by=owner-1
+EOF
+command_update() { :; }
+active_release_id() { printf '%s' v0.0.1; }
+verified_latest_release() {
+  UI_UPDATE_CURRENT_RELEASE=v0.0.1
+  UI_UPDATE_LATEST_RELEASE=v0.1.0
+  UI_UPDATE_AVAILABLE=true
+}
+require_root() { :; }
+command_update_from_ui
+grep -Fq '"state":"succeeded"' "$update_directory/status.json"
+grep -Fq '"requestId":"11111111-1111-4111-8111-111111111111"' "$update_directory/status.json"
+[[ ! -e "$update_directory/request" ]]
+
+desktop_test_home="$test_root/home"
+desktop_test_state="$desktop_test_home/.knotplane-docker-desktop"
+mkdir -p "$desktop_test_state/update-control"
+cat > "$desktop_test_state/desktop.env" <<'EOF'
+KNOTPLANE_ADMIN_BIND=127.0.0.1
+KNOTPLANE_UPDATE_DIRECTORY=/stale/path
+KNOTPLANE_HTTPS_PORT=8443
+EOF
+HOME="$desktop_test_home"
+desktop_set_update_directory "$desktop_test_state"
+grep -Fxq "KNOTPLANE_UPDATE_DIRECTORY=$desktop_test_state/update-control" "$desktop_test_state/desktop.env"
+if grep -Fq '/stale/path' "$desktop_test_state/desktop.env"; then
+  echo 'Docker Desktop migration retained a stale update directory' >&2
+  exit 1
+fi
+
+desktop_manifest="$test_root/desktop-images.env"
+desktop_compose="$test_root/desktop-compose.yaml"
+printf 'name: knotplane\nservices: {}\n' > "$desktop_compose"
+desktop_compose_sha=$(sha256_file "$desktop_compose")
+cat > "$desktop_manifest" <<EOF
+KNOTPLANE_VERSION=v0.1.3
+KNOTPLANE_COMPOSE_SHA256=$desktop_compose_sha
+KNOTPLANE_CONTROL_IMAGE=ghcr.io/knotplane/control@sha256:1111111111111111111111111111111111111111111111111111111111111111
+KNOTPLANE_AGENT_IMAGE=ghcr.io/knotplane/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222
+KNOTPLANE_MEDIA_WORKER_IMAGE=ghcr.io/knotplane/media-worker@sha256:3333333333333333333333333333333333333333333333333333333333333333
+KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/4444444444444444444444444444444444444444444444444444444444444444/knotplane-host
+KNOTPLANE_HOST_COMMAND_SHA256=4444444444444444444444444444444444444444444444444444444444444444
+EOF
+printf 'KNOTPLANE_VERSION=v0.1.2\n' > "$desktop_test_state/images.env"
+printf 'name: old\n' > "$desktop_test_state/compose.yaml"
+desktop_curl() {
+  local output=''
+  while (($#)); do
+    case $1 in --output) output=$2; shift 2 ;; *) shift ;; esac
+  done
+  if [[ $output == *images.env ]]; then cp "$desktop_manifest" "$output"; else cp "$desktop_compose" "$output"; fi
+}
+curl() { desktop_curl "$@"; }
+desktop_compose() { :; }
+desktop_socket_available() { :; }
+desktop_release_ready() { return 0; }
+install_verified_host_command() { :; }
+desktop_verified_update "$desktop_test_state"
+grep -Fxq 'KNOTPLANE_VERSION=v0.1.3' "$desktop_test_state/images.env"
+cmp -s "$desktop_compose" "$desktop_test_state/compose.yaml"
+unset -f curl desktop_curl desktop_compose desktop_socket_available desktop_release_ready install_verified_host_command
 
 prebuilt_dir="$RELEASES_DIR/v0.1.0"
 mkdir -p "$prebuilt_dir"

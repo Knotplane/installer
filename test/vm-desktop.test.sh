@@ -25,6 +25,11 @@ cat > "$temp/bin/multipass" <<'MOCK'
 printf 'unexpected Multipass call\n' >&2
 exit 90
 MOCK
+cat > "$temp/bin/launchctl" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$HOME/launchctl.log"
+exit 0
+MOCK
 cat > "$temp/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -71,6 +76,7 @@ case "${@: -1}" in
     case "${@: -3:1}" in
       https://knotplane.tah5882.dev/releases/v0.1.1/images.env) cp "$HOME/manifest" "${@: -1}" ;;
       https://knotplane.tah5882.dev/releases/*/compose.release.yaml) cp "$HOME/compose" "${@: -1}" ;;
+      https://knotplane.tah5882.dev/releases/*/knotplane-host) cp "$HOME/host-command" "${@: -1}" ;;
       *) exit 99 ;;
     esac ;;
 esac
@@ -78,6 +84,8 @@ MOCK
 chmod +x "$temp/bin/"*
 printf '%s\n' 'name: knotplane' 'services: {}' > "$HOME/compose"
 hash="$(shasum -a 256 "$HOME/compose" | awk '{print $1}')"
+cp "$repo/knotplane-host" "$HOME/host-command"
+host_digest="$(shasum -a 256 "$HOME/host-command" | awk '{print $1}')"
 digest="$(printf '%064d' 1)"
 cat > "$HOME/manifest" <<MANIFEST
 KNOTPLANE_VERSION=v0.1.1
@@ -85,8 +93,8 @@ KNOTPLANE_COMPOSE_SHA256=$hash
 KNOTPLANE_CONTROL_IMAGE=ghcr.io/knotplane/control@sha256:$digest
 KNOTPLANE_AGENT_IMAGE=ghcr.io/knotplane/agent@sha256:$digest
 KNOTPLANE_MEDIA_WORKER_IMAGE=ghcr.io/knotplane/media-worker@sha256:$digest
-KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/$digest/knotplane-host
-KNOTPLANE_HOST_COMMAND_SHA256=$digest
+KNOTPLANE_HOST_COMMAND_URL=https://knotplane.tah5882.dev/releases/$host_digest/knotplane-host
+KNOTPLANE_HOST_COMMAND_SHA256=$host_digest
 MANIFEST
 export DOCKER_CONTEXT=remote DOCKER_HOST=tcp://remote:2375 DOCKER_CONFIG=/remote COMPOSE_FILE=/remote.yml
 export COMPOSE_PROJECT_NAME=wrong KNOTPLANE_ADMIN_BIND=0.0.0.0
@@ -220,6 +228,9 @@ launcher > "$HOME/installed"
 grep -q 'Private console: http://localhost:4310' "$HOME/installed"
 grep -qx KNOTPLANE_ADMIN_BIND=127.0.0.1 "$HOME/.knotplane-docker-desktop/desktop.env"
 grep -qx KNOTPLANE_ROUTE_BIND=127.0.0.1 "$HOME/.knotplane-docker-desktop/desktop.env"
+grep -Fxq "KNOTPLANE_UPDATE_DIRECTORY=$HOME/.knotplane-docker-desktop/update-control" "$HOME/.knotplane-docker-desktop/desktop.env"
+[[ -x "$HOME/.knotplane-docker-desktop/knotplane-desktop-host" ]]
+grep -q 'bootstrap' "$HOME/launchctl.log"
 grep -Fxq -- --no-build "$HOME/mutations"
 grep -Fxq "ghcr.io/knotplane/media-worker@sha256:$digest" "$HOME/mutations"
 if grep -q '#token=' "$HOME/installed"; then exit 1; fi
