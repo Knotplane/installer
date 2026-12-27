@@ -519,6 +519,31 @@ test_requires_all_compose_services() {
   pass "activation requires control, agent, and ingress"
 }
 
+test_existing_linux_bootstrap() {
+  local root host_command installer_copy
+  root=$(mktemp -d)
+  host_command="$root/knotplane-host"
+  mkdir -p "$root/opt/knotplane" "$root/etc/knotplane"
+  : > "$root/etc/knotplane/host.env"
+  printf '%s\n' '#!/usr/bin/env bash' '[[ $1 == update ]]' > "$host_command"
+  chmod 0700 "$host_command"
+  installer_copy="$root/install.sh"
+  sed -e "s#readonly INSTALL_ROOT=\"/opt/knotplane\"#readonly INSTALL_ROOT=\"$root/opt/knotplane\"#" \
+    -e "s#readonly CONFIG_ROOT=\"/etc/knotplane\"#readonly CONFIG_ROOT=\"$root/etc/knotplane\"#" \
+    "$INSTALLER" > "$installer_copy"
+  KNOTPLANE_INSTALLER_LIBRARY=1 KNOTPLANE_INSTALLER_TEST_MODE=1 \
+    KNOTPLANE_TEST_HOST_COMMAND="$host_command" INSTALLER_COPY="$installer_copy" FIXTURE_ROOT="$root" bash -c '
+      set -Eeuo pipefail
+      source "$INSTALLER_COPY"
+      safe_root_owned_path() { return 0; }
+      install_host_command() { printf "%s\\n" updated > "$FIXTURE_ROOT/host-command-replaced"; }
+      bootstrap_existing_host_update
+    '
+  [[ -f "$root/host-command-replaced" ]] || fail "Linux bootstrap did not replace the verified host command"
+  rm -rf -- "$root"
+  pass "existing Linux installations bootstrap verified host updates"
+}
+
 test_static_safety
 test_public_ipv4_selection
 test_network_options
@@ -533,6 +558,7 @@ test_manifest_contract
 test_rejects_tampered_resume_files
 test_release_metadata_permissions
 test_requires_all_compose_services
+test_existing_linux_bootstrap
 test_tty_setup_urls
 
 (
